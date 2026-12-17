@@ -1399,3 +1399,350 @@ export function getFogStateAt(grid, xFt, yFt) {
   }
   return grid.cells[row * grid.cols + col];
 }
+
+// ============================================================================
+// 6. Scene Collision Hitbox Inspection & Sittable Prop Queries
+// ============================================================================
+
+function normalizeBoxShape(item) {
+  if (item.shape === 'circle' || item.shape === 'rect' || item.shape === 'segment') {
+    return item.shape;
+  }
+  if (item.shape === 'box' || item.shape === 'rectangle') {
+    return 'rect';
+  }
+  if (
+    Number.isFinite(item.x1) && Number.isFinite(item.y1)
+    && Number.isFinite(item.x2) && Number.isFinite(item.y2)
+    && !Number.isFinite(item.w ?? item.widthFt ?? item.width)
+  ) {
+    return 'segment';
+  }
+  const r = item.r ?? item.radiusFt ?? item.radius;
+  const w = item.w ?? item.widthFt ?? item.width;
+  if (Number.isFinite(r) && r > 0 && !Number.isFinite(w)) {
+    return 'circle';
+  }
+  return 'rect';
+}
+
+function buildSeatOrObstacleDescriptor(item, fallbackId, defaults) {
+  const shape = normalizeBoxShape(item);
+  const id = item.id || fallbackId;
+  const label = item.label || item.name || id;
+  const category = item.category || item.kind || defaults.category;
+  const blocksMovement = defaults.forceNonBlocking
+    ? false
+    : (item.blocksMovement !== false && item.blocksMove !== false);
+  const blocksSight = defaults.forceNonBlocking ? false : item.blocksSight === true;
+  const sittable = defaults.forceSittable ? true : Boolean(item.sittable);
+  const seatFacingRad = Number.isFinite(item.seatFacingRad) ? item.seatFacingRad : 0;
+
+  if (shape === 'circle') {
+    const x = Number(item.x ?? item.cx ?? 0);
+    const y = Number(item.y ?? item.cy ?? 0);
+    const r = Math.max(0, Number(item.r ?? item.radiusFt ?? item.radius ?? defaults.defaultRadius ?? 1.8));
+    const seatPos = sittable
+      ? (item.seatPos && Number.isFinite(item.seatPos.x) && Number.isFinite(item.seatPos.y)
+        ? { x: Number(item.seatPos.x), y: Number(item.seatPos.y) }
+        : { x, y })
+      : null;
+
+    return {
+      id,
+      label,
+      category,
+      shape: 'circle',
+      blocksMovement,
+      blocksSight,
+      sittable,
+      open: false,
+      x,
+      y,
+      w: r * 2,
+      h: r * 2,
+      r,
+      x1: x - r,
+      y1: y - r,
+      x2: x + r,
+      y2: y + r,
+      seatPos,
+      seatFacingRad,
+    };
+  }
+
+  // Rect descriptor
+  let x;
+  let y;
+  let w;
+  let h;
+  if (
+    Number.isFinite(item.x1) && Number.isFinite(item.y1)
+    && Number.isFinite(item.x2) && Number.isFinite(item.y2)
+    && !Number.isFinite(item.w ?? item.widthFt ?? item.width)
+  ) {
+    x = Math.min(item.x1, item.x2);
+    y = Math.min(item.y1, item.y2);
+    w = Math.abs(item.x2 - item.x1);
+    h = Math.abs(item.y2 - item.y1);
+  } else {
+    w = Math.max(0, Number(item.w ?? item.widthFt ?? item.width ?? 0));
+    h = Math.max(0, Number(item.h ?? item.heightFt ?? item.height ?? 0));
+    const rawX = Number(item.x ?? 0);
+    const rawY = Number(item.y ?? 0);
+    x = item.centered === true ? rawX - w * 0.5 : rawX;
+    y = item.centered === true ? rawY - h * 0.5 : rawY;
+  }
+
+  const seatPos = sittable
+    ? (item.seatPos && Number.isFinite(item.seatPos.x) && Number.isFinite(item.seatPos.y)
+      ? { x: Number(item.seatPos.x), y: Number(item.seatPos.y) }
+      : { x: x + w * 0.5, y: y + h * 0.5 })
+    : null;
+
+  return {
+    id,
+    label,
+    category,
+    shape: 'rect',
+    blocksMovement,
+    blocksSight,
+    sittable,
+    open: false,
+    x,
+    y,
+    w,
+    h,
+    r: 0,
+    x1: x,
+    y1: y,
+    x2: x + w,
+    y2: y + h,
+    seatPos,
+    seatFacingRad,
+  };
+}
+
+/**
+ * Normalizes all placed geometry on a scene (`walls`, `obstacles`, `seats`, and
+ * `interactables`) into a unified list of inspectable hitbox descriptors in Feet.
+ *
+ * @param {object|null|undefined} scene
+ * @returns {Array<{
+ *   id: string,
+ *   label: string,
+ *   category: string,
+ *   shape: 'segment'|'rect'|'circle',
+ *   blocksMovement: boolean,
+ *   blocksSight: boolean,
+ *   sittable: boolean,
+ *   open: boolean,
+ *   x: number,
+ *   y: number,
+ *   w: number,
+ *   h: number,
+ *   r: number,
+ *   x1: number,
+ *   y1: number,
+ *   x2: number,
+ *   y2: number,
+ *   seatPos: { x: number, y: number } | null,
+ *   seatFacingRad: number,
+ * }>}
+ */
+export function getSceneCollisionBoxes(scene) {
+  if (!scene || typeof scene !== 'object') return [];
+
+  const boxes = [];
+  const seenIds = new Set();
+
+  // 1. Walls, doors, windows, and partition segments
+  if (Array.isArray(scene.walls)) {
+    for (let i = 0; i < scene.walls.length; i++) {
+      const w = scene.walls[i];
+      if (!w || !Number.isFinite(w.x1) || !Number.isFinite(w.y1) || !Number.isFinite(w.x2) || !Number.isFinite(w.y2)) {
+        continue;
+      }
+      const id = w.id || `wall-${i}`;
+      seenIds.add(id);
+      const category = w.type || 'wall';
+      boxes.push({
+        id,
+        label: w.label || w.name || id,
+        category,
+        shape: 'segment',
+        blocksMovement: isSegmentBlockingMovement(w),
+        blocksSight: isSegmentBlockingSight(w),
+        sittable: false,
+        open: category === 'door' ? isDoorOpen(w) : false,
+        x: (w.x1 + w.x2) * 0.5,
+        y: (w.y1 + w.y2) * 0.5,
+        w: Math.abs(w.x2 - w.x1),
+        h: Math.abs(w.y2 - w.y1),
+        r: 0,
+        x1: w.x1,
+        y1: w.y1,
+        x2: w.x2,
+        y2: w.y2,
+        seatPos: null,
+        seatFacingRad: 0,
+      });
+    }
+  }
+
+  // 2. Furniture, counters, tables, trees, rocks, and other obstacles
+  if (Array.isArray(scene.obstacles)) {
+    for (let i = 0; i < scene.obstacles.length; i++) {
+      const o = scene.obstacles[i];
+      if (!o || typeof o !== 'object') continue;
+      const desc = buildSeatOrObstacleDescriptor(o, `obstacle-${i}`, {
+        category: 'prop',
+        forceNonBlocking: false,
+        forceSittable: false,
+        defaultRadius: 2.0,
+      });
+      if (seenIds.has(desc.id)) continue;
+      seenIds.add(desc.id);
+      boxes.push(desc);
+    }
+  }
+
+  // 3. Dedicated sittable seats
+  if (Array.isArray(scene.seats)) {
+    for (let i = 0; i < scene.seats.length; i++) {
+      const s = scene.seats[i];
+      if (!s || typeof s !== 'object') continue;
+      const desc = buildSeatOrObstacleDescriptor(s, `seat-${i}`, {
+        category: 'chair',
+        forceNonBlocking: true,
+        forceSittable: true,
+        defaultRadius: 1.85,
+      });
+      if (seenIds.has(desc.id)) continue;
+      seenIds.add(desc.id);
+      boxes.push(desc);
+    }
+  }
+
+  // 4. Additional interactables (deduplicated against walls, obstacles, and seats)
+  if (Array.isArray(scene.interactables)) {
+    for (let i = 0; i < scene.interactables.length; i++) {
+      const item = scene.interactables[i];
+      if (!item || typeof item !== 'object') continue;
+      const itemId = item.id || `interactable-${i}`;
+      if (seenIds.has(itemId)) continue;
+      const isSeat = item.sittable === true || item.kind === 'seat';
+      const desc = buildSeatOrObstacleDescriptor(item, itemId, {
+        category: isSeat ? 'chair' : 'prop',
+        forceNonBlocking: isSeat,
+        forceSittable: isSeat,
+        defaultRadius: 1.85,
+      });
+      seenIds.add(desc.id);
+      boxes.push(desc);
+    }
+  }
+
+  return boxes;
+}
+
+/**
+ * Hit-tests a world coordinate `(fx, fy)` in Feet against all collision boxes
+ * on `scene`. Selection priority favors interactive sittable chairs & doors first,
+ * then furniture/obstacles, then walls & windows, breaking ties by closest distance.
+ *
+ * @param {object} scene
+ * @param {number} fx
+ * @param {number} fy
+ * @param {number} [padFt=0.85]
+ * @returns {object|null}
+ */
+export function hitTestCollisionBox(scene, fx, fy, padFt = 0.85) {
+  if (!scene || !Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+  const pad = Math.max(0, Number.isFinite(padFt) ? Number(padFt) : 0.85);
+  const boxes = getSceneCollisionBoxes(scene);
+
+  let best = null;
+  let bestTier = Infinity;
+  let bestEdgeDist = Infinity;
+  let bestCenterDist = Infinity;
+
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i];
+    let edgeDist = Infinity;
+    let centerDist = Infinity;
+
+    if (box.shape === 'circle') {
+      centerDist = Math.hypot(fx - box.x, fy - box.y);
+      if (centerDist > box.r + pad) continue;
+      edgeDist = Math.max(0, centerDist - box.r);
+    } else if (box.shape === 'rect') {
+      const qx = Math.max(box.x, Math.min(box.x + box.w, fx));
+      const qy = Math.max(box.y, Math.min(box.y + box.h, fy));
+      edgeDist = Math.hypot(fx - qx, fy - qy);
+      if (edgeDist > pad) continue;
+      centerDist = Math.hypot(fx - (box.x + box.w * 0.5), fy - (box.y + box.h * 0.5));
+    } else if (box.shape === 'segment') {
+      const cp = closestPointOnSegment(fx, fy, box.x1, box.y1, box.x2, box.y2);
+      edgeDist = Math.hypot(fx - cp.x, fy - cp.y);
+      if (edgeDist > pad) continue;
+      centerDist = Math.hypot(fx - box.x, fy - box.y);
+    } else {
+      continue;
+    }
+
+    let tier = 2;
+    if (box.sittable || box.category === 'door') {
+      tier = 0;
+    } else if (box.shape !== 'segment') {
+      tier = 1;
+    }
+
+    const betterTier = tier < bestTier;
+    const sameTier = tier === bestTier;
+    const betterEdge = sameTier && edgeDist < bestEdgeDist - 1e-6;
+    const sameEdge = sameTier && Math.abs(edgeDist - bestEdgeDist) <= 1e-6;
+    const betterCenter = sameEdge && centerDist < bestCenterDist;
+
+    if (betterTier || betterEdge || betterCenter) {
+      best = box;
+      bestTier = tier;
+      bestEdgeDist = edgeDist;
+      bestCenterDist = centerDist;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Finds the nearest sittable seat descriptor on `scene` within `maxDistFt`
+ * of world coordinate `(fx, fy)`. Returns `null` if no seat is within range.
+ *
+ * @param {object} scene
+ * @param {number} fx
+ * @param {number} fy
+ * @param {number} [maxDistFt=6.5]
+ * @returns {object|null}
+ */
+export function findNearestSeat(scene, fx, fy, maxDistFt = 6.5) {
+  if (!scene || !Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+  const maxDist = Math.max(0, Number.isFinite(maxDistFt) ? Number(maxDistFt) : 6.5);
+  const boxes = getSceneCollisionBoxes(scene);
+
+  let nearest = null;
+  let nearestDist = Infinity;
+
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i];
+    if (!box.sittable) continue;
+    const sp = box.seatPos || { x: box.x, y: box.y };
+    const dist = Math.hypot(fx - sp.x, fy - sp.y);
+    if (dist <= maxDist && dist < nearestDist) {
+      nearest = box;
+      nearestDist = dist;
+    }
+  }
+
+  return nearest;
+}

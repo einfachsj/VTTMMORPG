@@ -1,12 +1,15 @@
 /**
  * VTTMMORPG // Full-Bleed 60–144 FPS Tactical MMO Canvas Engine
- * - Illustrated Single-Level Tavern Battle Map (`tavern_battlemap.png`, 120x90 ft Gridless)
+ * - Illustrated Single-Level & Seamless Multi-Chunk Battle Maps (120x90 ft Gridless)
+ * - Multi-Pass Offscreen Day/Night Atmospheric Filter with Dynamic Flickering Light Pools
  * - Ultra-Smooth Exponential Interpolation (`1 - Math.exp(-22 * dtSec)`) for Remote Players & AI Monsters
  * - Zero-Latency Client-Side Prediction (WASD / Arrow Keys at 34 ft/sec + Click & Hold-to-Move Steering)
  * - Gentle Damped Camera Follow + Full Zoom & Right-Drag Pan Control
+ * - Interactive Sittable Chairs/Benches, Clickable Doors & Seamless Chunk Border Transitions
  * - Realtime Enemy Ground Telegraphs (Under Tokens) + Crisp Combat Slash / Shield / Demoralize / Surge VFX (Above Tokens)
  * - True 3-State Standard Fog of War (Unexplored / Explored Dim / Active Visible) & Window Viewing Angles
- * - Strict Boundary Collision, Clickable Doors, Unified Blender 3D Tokens & World Map V2 1:1 LOD 0–4 Continuity
+ * - Interactive Debug Collision Hitbox Inspector & 3-State FoW Diagnostic Layer
+ * - Strict Boundary Collision, Unified Blender 3D Tokens & World Map V2 1:1 LOD 0–4 Continuity
  */
 
 import { resolveLodFromZoom, findNearestBattleMapAnchor, getZoomForLod } from '../shared/world/lod-system.js';
@@ -18,7 +21,15 @@ import {
   createFogExplorationGrid,
   updateFogExploration,
   FOG_STATE,
+  getSceneCollisionBoxes,
+  hitTestCollisionBox,
+  findNearestSeat,
 } from '../shared/world/fog-of-war.js';
+import {
+  getDayNightState,
+  advanceWorldHour,
+  DEFAULT_DAY_CYCLE_MINUTES,
+} from '../shared/world/day-night.js';
 import {
   preloadCoreTokenAssets,
   getCachedImage,
@@ -90,6 +101,8 @@ export class CanvasEngine {
       showAoiCells: false,
       showVisibilityRays: false,
       showBoundaries: false,
+      showCollisionInspector: false,
+      showFogDiagnostic: false,
       lockedLod: null,
     };
 
@@ -109,6 +122,22 @@ export class CanvasEngine {
     this._fogSceneId = '';
     this._fogCanvas = document.createElement('canvas');
     this._fogCtx = this._fogCanvas.getContext('2d');
+
+    // Multi-Pass Offscreen Day/Night Atmospheric Lighting Compositor & Clock State
+    this._lightCanvas = document.createElement('canvas');
+    this._lightCtx = this._lightCanvas.getContext('2d');
+    this.worldTime = {
+      ...getDayNightState(21.0),
+      auto: true,
+      dayCycleMinutes: DEFAULT_DAY_CYCLE_MINUTES,
+    };
+    this.dayNightEnabled = true;
+
+    // Interactive Hover Inspection & Chunk Transition Crossfade State
+    this._hoveredCollider = null;
+    this._hoveredSeat = null;
+    this._chunkFadeAlpha = 0;
+    this._lastTransitionLabel = '';
 
     // Smooth 60-144 FPS Token Interpolation, Local Prediction & Steering State
     this._renderPos = new Map(); // entityId -> { rx, ry, facingRad, movingUntilMs, swingUntilMs }
@@ -164,7 +193,12 @@ export class CanvasEngine {
     this.lastFrameMs = 0;
 
     preloadCoreTokenAssets();
+    // Preload all 5 seamless chunk battlemap artworks + World Map V2 atlas for instant transitions
     getCachedImage('./assets/maps/tavern_battlemap.png');
+    getCachedImage('./assets/maps/chunk_south_road.png');
+    getCachedImage('./assets/maps/chunk_east_glade.png');
+    getCachedImage('./assets/maps/chunk_west_brook.png');
+    getCachedImage('./assets/maps/chunk_north_ridge.png');
     getCachedImage('./assets/maps/world_globe_albedo.png');
 
     this._bindEvents();
@@ -180,8 +214,28 @@ export class CanvasEngine {
     this.canvas.height = Math.floor(this.height * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    this._fogCanvas.width = Math.max(1, Math.floor(this.width));
-    this._fogCanvas.height = Math.max(1, Math.floor(this.height));
+    const wPx = Math.max(1, Math.floor(this.width));
+    const hPx = Math.max(1, Math.floor(this.height));
+    this._fogCanvas.width = wPx;
+    this._fogCanvas.height = hPx;
+    this._lightCanvas.width = wPx;
+    this._lightCanvas.height = hPx;
+  }
+
+  setWorldTime(wt) {
+    if (!wt || typeof wt !== 'object') return;
+    const nextHour = Number.isFinite(Number(wt.hour)) ? Number(wt.hour) : this.worldTime.hour;
+    const state = getDayNightState(nextHour);
+    const auto = typeof wt.auto === 'boolean' ? wt.auto : this.worldTime.auto;
+    const dayCycleMinutes = Number.isFinite(Number(wt.dayCycleMinutes)) && Number(wt.dayCycleMinutes) > 0
+      ? Number(wt.dayCycleMinutes)
+      : (this.worldTime.dayCycleMinutes || DEFAULT_DAY_CYCLE_MINUTES);
+    Object.assign(this.worldTime, state, { auto, dayCycleMinutes });
+  }
+
+  triggerChunkCrossfade(label = '') {
+    this._chunkFadeAlpha = 0.85;
+    this._lastTransitionLabel = String(label || '');
   }
 
   setWorld(world) {
@@ -212,6 +266,8 @@ export class CanvasEngine {
       this._localPred.initialized = false;
       this._moveTarget = null;
       this._clickRipple = null;
+      this._hoveredCollider = null;
+      this._hoveredSeat = null;
       this.telegraphs = [];
       this._telegraphSmooth.clear();
       this.vfxList = [];
@@ -697,6 +753,7 @@ export class CanvasEngine {
         facingRad: pred.facingRad,
         movingUntilMs: pred.isMoving ? nowMs + 140 : (prevRp?.movingUntilMs || 0),
         swingUntilMs: prevRp?.swingUntilMs || 0,
+        lastSeenMs: nowMs,
       });
     }
 
@@ -718,9 +775,11 @@ export class CanvasEngine {
           facingRad: Number.isFinite(tok.rt?.facingRad) ? tok.rt.facingRad : (tok.facingRad || 0),
           movingUntilMs: 0,
           swingUntilMs: 0,
+          lastSeenMs: nowMs,
         };
         this._renderPos.set(tok.id, rp);
       } else {
+        rp.lastSeenMs = nowMs;
         const dx = tx - rp.rx;
         const dy = ty - rp.ry;
         const dist = Math.hypot(dx, dy);
@@ -731,9 +790,9 @@ export class CanvasEngine {
         } else {
           rp.rx += dx * lerpFactor;
           rp.ry += dy * lerpFactor;
-          if (dist > 0.08) {
+          if (dist > 0.14) {
             rp.facingRad = Math.atan2(dy, dx);
-            rp.movingUntilMs = nowMs + 160;
+            rp.movingUntilMs = nowMs + 180;
           } else if (Number.isFinite(tok.rt?.facingRad)) {
             rp.facingRad = tok.rt.facingRad;
           }
@@ -741,10 +800,12 @@ export class CanvasEngine {
       }
     }
 
-    // Clean up departed entity render caches
-    if (this._renderPos.size > activeIds.size + 16) {
-      for (const id of this._renderPos.keys()) {
-        if (!activeIds.has(id)) this._renderPos.delete(id);
+    // Clean up truly departed entity render caches after a 500ms grace TTL (prevents edge-flicker resets)
+    if (this._renderPos.size > activeIds.size + 8) {
+      for (const [id, rp] of this._renderPos.entries()) {
+        if (!activeIds.has(id) && (nowMs - (rp.lastSeenMs || 0)) > 500) {
+          this._renderPos.delete(id);
+        }
       }
     }
   }
@@ -753,11 +814,22 @@ export class CanvasEngine {
     window.addEventListener('resize', () => this._resize());
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-    // Keyboard WASD / Arrow Keys for instant 360-degree movement
+    // Keyboard WASD / Arrow Keys for instant 360-degree movement + 'E' to sit on nearby seats
     window.addEventListener('keydown', (e) => {
       if (this._isTypingElement(e.target) || this._isTypingElement(document.activeElement)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const key = String(e.key || '').toLowerCase();
+      if (key === 'e') {
+        if (e.repeat || this.mode !== 'battle' || this._isMovementBlockedByUi() || !this.scene) return;
+        e.preventDefault();
+        const viewer = this._getViewerToken(this._allBattleTokens());
+        const vp = this._getViewerCoords(viewer);
+        const seat = findNearestSeat(this.scene, vp.x, vp.y, 8);
+        this._moveTarget = null;
+        this._isHoldSteering = false;
+        this.cb.onSitChair?.(seat ? seat.id : 'nearest');
+        return;
+      }
       if (!MOVE_KEYS.has(key)) return;
       if (this.mode !== 'battle' || this._isMovementBlockedByUi()) return;
       if (key.startsWith('arrow')) e.preventDefault();
@@ -887,6 +959,23 @@ export class CanvasEngine {
         return;
       }
 
+      // Left click on a nearby sittable chair / stool / bench / log -> sit directly instead of walking onto it
+      if (e.button === 0 && this.scene) {
+        const seat = findNearestSeat(this.scene, ft.x, ft.y, 2.4);
+        if (seat) {
+          const viewer = this._getViewerToken(this._allBattleTokens());
+          const vp = this._getViewerCoords(viewer);
+          const sp = seat.seatPos || { x: seat.x, y: seat.y };
+          if (distanceFt(vp.x, vp.y, sp.x, sp.y) <= 16) {
+            this._moveTarget = null;
+            this._isHoldSteering = false;
+            this.cb.onSitChair?.(seat.id);
+            this.pointer.down = false;
+            return;
+          }
+        }
+      }
+
       // Left click empty floor -> instant client-predicted click & hold-to-move steering
       if (e.button === 0) {
         const nowMs = performance.now();
@@ -917,10 +1006,29 @@ export class CanvasEngine {
         this.pointer.worldX = ft.x;
         this.pointer.worldY = ft.y;
 
+        // Live seat & debug collision hitbox hover tracking
+        this._hoveredSeat = this.scene ? findNearestSeat(this.scene, ft.x, ft.y, 2.4) : null;
+        this._hoveredCollider = (this.scene && this.debugOverlays.showCollisionInspector)
+          ? hitTestCollisionBox(this.scene, ft.x, ft.y, 0.9)
+          : null;
+
         if (!this.pointer.down) {
           const overDoor = Boolean(this._hitTestDoor(sx, sy));
           const overTok = Boolean(this._hitTestBattleToken(ft.x, ft.y));
-          this.canvas.style.cursor = (overDoor || overTok) ? 'pointer' : 'default';
+          let overReachableSeat = false;
+          if (this._hoveredSeat) {
+            const viewer = this._getViewerToken(this._allBattleTokens());
+            const vp = this._getViewerCoords(viewer);
+            const sp = this._hoveredSeat.seatPos || { x: this._hoveredSeat.x, y: this._hoveredSeat.y };
+            overReachableSeat = distanceFt(vp.x, vp.y, sp.x, sp.y) <= 16;
+          }
+          if (overDoor || overTok || overReachableSeat) {
+            this.canvas.style.cursor = 'pointer';
+          } else if (this.debugOverlays.showCollisionInspector && this._hoveredCollider) {
+            this.canvas.style.cursor = 'crosshair';
+          } else {
+            this.canvas.style.cursor = 'default';
+          }
           return;
         }
 
@@ -1030,6 +1138,21 @@ export class CanvasEngine {
     const nowMs = performance.now();
     const dtSec = Math.min(0.05, Math.max(0.0001, (nowMs - this._lastLoopNowMs) / 1000));
     this._lastLoopNowMs = nowMs;
+
+    // Smoothly decay chunk arrival crossfade vignette
+    if (this._chunkFadeAlpha > 0) {
+      this._chunkFadeAlpha = Math.max(0, this._chunkFadeAlpha - dtSec * 3.4);
+    }
+
+    // Gently advance local world clock between server sync pulses when auto cycle is active
+    if (this.worldTime && this.worldTime.auto) {
+      this.worldTime.hour = advanceWorldHour(
+        this.worldTime.hour,
+        dtSec,
+        this.worldTime.dayCycleMinutes || DEFAULT_DAY_CYCLE_MINUTES,
+      );
+      Object.assign(this.worldTime, getDayNightState(this.worldTime.hour));
+    }
 
     if (this.mode === 'battle' && this.scene) {
       this._stepRealtimeMotion(nowMs, dtSec);
@@ -1228,7 +1351,7 @@ export class CanvasEngine {
   }
 
   // ===========================================================================
-  // LOD 4: Illustrated Tavern Battle Map + Telegraphs + Combat VFX + 3-State FoW
+  // LOD 4: Illustrated Battle Map + Day/Night Filter + Combat VFX + 3-State FoW
   // ===========================================================================
   _renderBattleMapLod4(ctx, nowMs) {
     const s = this.scene;
@@ -1241,7 +1364,7 @@ export class CanvasEngine {
     ctx.fillStyle = '#05080c';
     ctx.fillRect(0, 0, this.width, this.height);
 
-    // Layer 0: Illustrated Tavern Battle Map Artwork (100% Gridless)
+    // Layer 0: Illustrated Battle Map Artwork (100% Gridless)
     const bgImg = getCachedImage(s.backgroundImage || s.imageUrl);
     if (bgImg) {
       ctx.drawImage(bgImg, tl.x, tl.y, mapPxW, mapPxH);
@@ -1250,20 +1373,10 @@ export class CanvasEngine {
       ctx.fillRect(tl.x, tl.y, mapPxW, mapPxH);
     }
 
-    // Subtle atmospheric warm lantern & firelight glow on floor
-    for (const l of s.lights || []) {
-      const p = this.battleFtToScreen(l.x, l.y);
-      const flicker = l.flicker ? (0.94 + Math.sin(nowMs * 0.008 + l.x) * 0.06) : 1;
-      const rPx = (l.dimFt || 38) * this.pxPerFt * flicker;
-      const g = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, rPx);
-      g.addColorStop(0, `${l.color || '#ffae42'}2a`);
-      g.addColorStop(0.55, `${l.color || '#ffae42'}10`);
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = g;
-      ctx.beginPath(); ctx.arc(p.x, p.y, rPx, 0, Math.PI * 2); ctx.fill();
-    }
+    // Layer 0.25: Multi-Pass Offscreen Day/Night Atmospheric Filter + Dynamic Light Pools
+    this._renderDayNightFilter(ctx, tl, mapPxW, mapPxH, nowMs);
 
-    // Optional F3 Debug Overlays ONLY when toggled inside F3 Lab
+    // Optional F3 10-ft Reference Lines
     if (this.debugOverlays.showFeetGrid) {
       ctx.strokeStyle = 'rgba(255,255,255,0.08)';
       ctx.lineWidth = 1;
@@ -1275,10 +1388,6 @@ export class CanvasEngine {
         const p = this.battleFtToScreen(0, fy);
         ctx.beginPath(); ctx.moveTo(tl.x, p.y); ctx.lineTo(tl.x + mapPxW, p.y); ctx.stroke();
       }
-    }
-
-    if (this.debugOverlays.showBoundaries || this.debugOverlays.showWallNormals) {
-      this._renderDebugBoundaries(ctx, s);
     }
 
     // Compute Live 2D Visibility Polygon from Smooth Predicted Viewer Position
@@ -1294,20 +1403,35 @@ export class CanvasEngine {
       }
     }
 
+    // Layer 0.6: Subtle Inviting Highlight Ring for Hovered Sittable Chairs & Benches (Under Tokens)
+    this._renderHoveredSeatHighlight(ctx, viewerPos, nowMs);
+
     // Layer 0.7: Delicate Animated Golden Floor Ripple Ring for Click-to-Move Destination
     this._renderClickMoveRipple(ctx, nowMs);
 
     // Layer 0.8: Enemy Ground Telegraphs (STRICTLY UNDER Tokens!)
     this._renderEnemyTelegraphs(ctx, nowMs, viewerPos);
 
-    // Layer 1: Rendered Tokens at Silky-Smooth Interpolated / Predicted Coordinates
+    // Layer 1: Rendered Tokens at Silky-Smooth Interpolated / Predicted Coordinates (Deterministically Y-Sorted!)
     const activeTurnId = this.combat?.status === 'active' ? this.combat.combatants[this.combat.turnIndex]?.id : null;
-
-    for (const tok of tokens) {
+    const visibleEntries = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok || !tok.id) continue;
       if (!this._isTokenVisibleToViewer(tok, viewer)) continue;
       const dispPos = this._getTokenDisplayPos(tok);
       const p = this.battleFtToScreen(dispPos.x, dispPos.y);
       const rPx = Math.max(12, (tok.radiusFt || 2.5) * this.pxPerFt * 1.12);
+      visibleEntries.push({ tok, dispPos, p, rPx });
+    }
+    visibleEntries.sort((a, b) => {
+      const dy = a.dispPos.y - b.dispPos.y;
+      if (Math.abs(dy) > 0.01) return dy;
+      return String(a.tok.id).localeCompare(String(b.tok.id));
+    });
+
+    for (let i = 0; i < visibleEntries.length; i++) {
+      const { tok, dispPos, p, rPx } = visibleEntries[i];
 
       if (this.debugOverlays.showReachRings) {
         ctx.strokeStyle = 'rgba(204, 163, 90, 0.28)';
@@ -1335,6 +1459,24 @@ export class CanvasEngine {
         facingRad: dispPos.facingRad,
         showFacing: dispPos.isMoving || dispPos.swingUntilMs > nowMs,
       });
+
+      // Small crisp Seated Badge on top-right of token rim when seated on a chair/bench
+      if (tok.seatedOn) {
+        const bx = p.x + rPx * 0.72;
+        const by = p.y - rPx * 0.72;
+        const br = Math.max(8, Math.min(11, rPx * 0.38));
+        ctx.fillStyle = 'rgba(10, 18, 28, 0.92)';
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.88)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(bx, by, br, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = `${Math.round(br * 1.12)}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('🪑', bx, by + 0.5);
+      }
       ctx.restore();
     }
 
@@ -1344,6 +1486,32 @@ export class CanvasEngine {
     // Layer 2: True 3-State Standard Fog of War Compositing (Unexplored / Explored Dim / Active Visible)
     if (visPoly && visPoly.length >= 3) {
       this._renderStandardFogOfWar(ctx, tl, mapPxW, mapPxH, visPoly);
+    }
+
+    // Layer 2.4: Optional 3-State FoW Diagnostic Overlay (ABOVE Fog of War)
+    if (this.debugOverlays.showFogDiagnostic) {
+      const diagPoly = visPoly || computeAccurateVisibilityPolygon(
+        viewerPos.x,
+        viewerPos.y,
+        s.visionRangeFt || 72,
+        s.walls || [],
+        120,
+      );
+      this._renderFogDiagnosticLayer(ctx, tl, diagPoly);
+    }
+
+    // Layer 2.6: Interactive Debug Collision Hitbox & Boundary Outlines
+    if (
+      this.debugOverlays.showCollisionInspector
+      || this.debugOverlays.showBoundaries
+      || this.debugOverlays.showWallNormals
+    ) {
+      this._renderCollisionInspector(ctx, s);
+    }
+
+    // Layer 2.8: Seamless Chunk Edge-Portal Directional Hints (within 14 ft of open borders)
+    if (s.chunkCoords) {
+      this._renderChunkEdgeHints(ctx, s, viewerPos, nowMs);
     }
 
     // Layer 3: Interactive Clickable Door Badges (Always crisp above FoW)
@@ -1370,12 +1538,9 @@ export class CanvasEngine {
     }
 
     // Layer 4: Crisp Readable Nameplates + HP Bars + Lobby Speech Bubbles ABOVE Fog of War
-    for (const tok of tokens) {
-      if (!this._isTokenVisibleToViewer(tok, viewer)) continue;
-      const dispPos = this._getTokenDisplayPos(tok);
-      const p = this.battleFtToScreen(dispPos.x, dispPos.y);
-      const rPx = Math.max(12, (tok.radiusFt || 2.5) * this.pxPerFt * 1.12);
-      if (tokens.length < 80 || tok.kind !== 'bot') {
+    for (let i = 0; i < visibleEntries.length; i++) {
+      const { tok, p, rPx } = visibleEntries[i];
+      if (visibleEntries.length < 80 || tok.kind !== 'bot') {
         drawTokenNameplate(ctx, tok, p.x, p.y, rPx);
       }
       const bubble = this.speechBubbles.get(tok.id);
@@ -1398,6 +1563,16 @@ export class CanvasEngine {
 
     // Layer 5: Crisp Floating Combat & Damage Numbers
     this._renderFloatingTexts(ctx, nowMs);
+
+    // Layer 5.5: Interactive Hitbox Inspector Hover Card (Topmost above UI markers)
+    if (this.debugOverlays.showCollisionInspector && this._hoveredCollider) {
+      this._renderInspectorTooltip(ctx, this._hoveredCollider);
+    }
+
+    // Layer 6: Smooth Brief Chunk Arrival Crossfade Vignette & Arrival Banner
+    if (this._chunkFadeAlpha > 0.005) {
+      this._renderChunkCrossfade(ctx);
+    }
   }
 
   // ===========================================================================
@@ -1971,27 +2146,672 @@ export class CanvasEngine {
     ctx.drawImage(this._fogCanvas, 0, 0);
   }
 
-  _renderDebugBoundaries(ctx, s) {
-    ctx.save();
-    for (const w of s.walls || []) {
-      const p1 = this.battleFtToScreen(w.x1, w.y1);
-      const p2 = this.battleFtToScreen(w.x2, w.y2);
-      ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
-      ctx.strokeStyle = w.type === 'window' ? '#38bdf8' : w.type === 'door' ? (w.open ? '#4ade80' : '#f59e0b') : '#f87171';
-      ctx.lineWidth = 3;
-      ctx.stroke();
+  _roundedRectPath(ctx, x, y, w, h, r) {
+    const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, rad);
+    } else {
+      ctx.moveTo(x + rad, y);
+      ctx.lineTo(x + w - rad, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+      ctx.lineTo(x + w, y + h - rad);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+      ctx.lineTo(x + rad, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+      ctx.lineTo(x, y + rad);
+      ctx.quadraticCurveTo(x, y, x + rad, y);
+      ctx.closePath();
     }
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
-    ctx.lineWidth = 1.5;
-    for (const o of s.obstacles || []) {
-      if (o.shape === 'circle') {
-        const p = this.battleFtToScreen(o.x, o.y);
-        ctx.beginPath(); ctx.arc(p.x, p.y, (o.r || o.radiusFt) * this.pxPerFt, 0, Math.PI * 2); ctx.stroke();
-      } else if (o.shape === 'rect') {
-        const p = this.battleFtToScreen(o.x, o.y);
-        ctx.strokeRect(p.x, p.y, (o.w || o.width) * this.pxPerFt, (o.h || o.height) * this.pxPerFt);
+  }
+
+  // ===========================================================================
+  // Multi-Pass Offscreen Day/Night Atmospheric Filter & Dynamic Light Pools
+  // ===========================================================================
+  _renderDayNightFilter(ctx, tl, mapPxW, mapPxH, nowMs) {
+    if (!this.dayNightEnabled || !this.worldTime || !this.scene) return;
+    const lctx = this._lightCtx;
+    const lw = this._lightCanvas.width;
+    const lh = this._lightCanvas.height;
+    if (!lctx || lw <= 0 || lh <= 0) return;
+
+    const s = this.scene;
+    const wt = this.worldTime;
+    const lampIntensity = Number.isFinite(wt.lampIntensity) ? wt.lampIntensity : 0.85;
+    const darknessAlpha = Number.isFinite(wt.darknessAlpha) ? wt.darknessAlpha : 0.4;
+    const lights = Array.isArray(s.lights) ? s.lights : [];
+
+    // Pass 1: Fill offscreen lightmap with ambient multiply color (Day warm white -> Dusk amber -> Night indigo)
+    lctx.save();
+    lctx.globalCompositeOperation = 'source-over';
+    lctx.clearRect(0, 0, lw, lh);
+    lctx.fillStyle = wt.multiplyColor || 'rgb(122, 136, 186)';
+    lctx.fillRect(0, 0, lw, lh);
+
+    // Pass 2: Paint warm radial light pools additively so lamps & fires carve bright pools into night/twilight
+    if (lights.length > 0 && lampIntensity > 0.02) {
+      lctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < lights.length; i++) {
+        const l = lights[i];
+        if (!l || !Number.isFinite(l.x) || !Number.isFinite(l.y)) continue;
+        const p = this.battleFtToScreen(l.x, l.y);
+        const flicker = l.flicker
+          ? (0.94 + Math.sin(nowMs * 0.0073 + l.x * 0.9) * 0.042 + Math.sin(nowMs * 0.0171 + l.y * 1.3) * 0.024)
+          : 1.0;
+        const brightPx = Math.max(8, (Number(l.brightFt) || 20) * this.pxPerFt * flicker);
+        const dimPx = Math.max(brightPx + 6, (Number(l.dimFt) || 40) * this.pxPerFt * flicker);
+        const baseInt = Number.isFinite(l.intensity) ? l.intensity : 0.85;
+        const coreAlpha = Math.min(1, 0.78 * baseInt * lampIntensity * flicker);
+        const midAlpha = Math.min(0.85, 0.36 * baseInt * lampIntensity * flicker);
+        const brightStop = Math.max(0.14, Math.min(0.75, brightPx / dimPx));
+        const col = l.color || '#ffae42';
+
+        const lg = lctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, dimPx);
+        lg.addColorStop(0, hexToRgba(col, coreAlpha.toFixed(3)));
+        lg.addColorStop(brightStop, hexToRgba(col, midAlpha.toFixed(3)));
+        lg.addColorStop(1, hexToRgba(col, 0));
+        lctx.fillStyle = lg;
+        lctx.beginPath();
+        lctx.arc(p.x, p.y, dimPx, 0, Math.PI * 2);
+        lctx.fill();
       }
     }
+    lctx.restore();
+
+    // Pass 3: Multiply lightmap onto the battlemap artwork inside map bounds
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(tl.x, tl.y, mapPxW, mapPxH);
+    ctx.clip();
+
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.drawImage(this._lightCanvas, 0, 0);
+
+    // Subtle sunlit lift during bright midday so the same artwork reads as crisp afternoon daylight
+    if (darknessAlpha < 0.14) {
+      const sunLift = Math.min(0.18, (0.14 - darknessAlpha) * 1.3);
+      ctx.globalCompositeOperation = 'screen';
+      ctx.fillStyle = `rgba(255, 246, 218, ${sunLift.toFixed(3)})`;
+      ctx.fillRect(tl.x, tl.y, mapPxW, mapPxH);
+    } else if (wt.phase === 'dawn' || wt.phase === 'dusk') {
+      // Gentle golden-hour horizon glaze at Dawn and Dusk
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = wt.sunTintRgba || 'rgba(242, 136, 98, 0.14)';
+      ctx.fillRect(tl.x, tl.y, mapPxW, mapPxH);
+      ctx.globalAlpha = 1;
+    }
+
+    // Pass 4: Subtle warm additive glow blooms over flickering fire & lantern sources in twilight/night
+    if (darknessAlpha > 0.12 && lights.length > 0) {
+      ctx.globalCompositeOperation = 'screen';
+      const bloomScale = Math.min(1, (darknessAlpha - 0.12) / 0.44) * lampIntensity;
+      for (let i = 0; i < lights.length; i++) {
+        const l = lights[i];
+        if (!l || !Number.isFinite(l.x) || !Number.isFinite(l.y)) continue;
+        const p = this.battleFtToScreen(l.x, l.y);
+        const flicker = l.flicker
+          ? (0.93 + Math.sin(nowMs * 0.0085 + l.x) * 0.045 + Math.sin(nowMs * 0.0191 + l.y * 1.1) * 0.025)
+          : 1.0;
+        const bloomR = Math.max(10, (Number(l.brightFt) || 20) * this.pxPerFt * (l.flicker ? 0.78 : 0.54) * flicker);
+        const baseAlpha = (l.flicker ? 0.25 : 0.12) * (Number.isFinite(l.intensity) ? l.intensity : 0.85) * bloomScale * flicker;
+        if (baseAlpha <= 0.005) continue;
+        const col = l.color || '#ffae42';
+        const bg = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, bloomR);
+        bg.addColorStop(0, hexToRgba(col, Math.min(0.42, baseAlpha).toFixed(3)));
+        bg.addColorStop(0.5, hexToRgba(col, Math.min(0.20, baseAlpha * 0.45).toFixed(3)));
+        bg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = bg;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, bloomR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     ctx.restore();
+  }
+
+  // ===========================================================================
+  // Sittable Chair / Bench Hover Highlight Ring (Under Tokens)
+  // ===========================================================================
+  _renderHoveredSeatHighlight(ctx, viewerPos, nowMs) {
+    const seat = this._hoveredSeat;
+    if (!seat || !this.scene) return;
+    const sp = seat.seatPos || { x: seat.x, y: seat.y };
+    if (!Number.isFinite(sp.x) || !Number.isFinite(sp.y)) return;
+    if (distanceFt(viewerPos.x, viewerPos.y, sp.x, sp.y) > 16) return;
+
+    if (this.visionEnabled && !this.adminMode && this.scene.fogOfWar) {
+      if (!isPointVisible(viewerPos.x, viewerPos.y, sp.x, sp.y, this.scene.visionRangeFt || 72, this.scene.walls || [])) {
+        return;
+      }
+    }
+
+    const p = this.battleFtToScreen(sp.x, sp.y);
+    const pulse = 1 + Math.sin(nowMs * 0.007) * 0.08;
+
+    ctx.save();
+    if (seat.shape === 'rect' && seat.w > 0 && seat.h > 0) {
+      const rp = this.battleFtToScreen(seat.x, seat.y);
+      const rw = seat.w * this.pxPerFt;
+      const rh = seat.h * this.pxPerFt;
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
+      ctx.strokeStyle = 'rgba(110, 231, 183, 0.88)';
+      ctx.lineWidth = 1.8;
+      this._roundedRectPath(ctx, rp.x - 2, rp.y - 2, rw + 4, rh + 4, 6);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      const rPx = Math.max(11, (seat.r || 1.8) * this.pxPerFt) * pulse;
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.18)';
+      ctx.strokeStyle = 'rgba(110, 231, 183, 0.90)';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Compact dark-glass "🪑 Sit" prompt chip above hovered seat
+    const label = '🪑 Sit';
+    ctx.font = '700 10.5px Inter, sans-serif';
+    const textW = ctx.measureText(label).width;
+    const pillW = textW + 14;
+    const pillH = 20;
+    const pillX = p.x - pillW * 0.5;
+    const pillY = p.y - Math.max(18, (seat.r || 1.8) * this.pxPerFt) - 18;
+
+    ctx.fillStyle = 'rgba(9, 14, 22, 0.88)';
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.72)';
+    ctx.lineWidth = 1.2;
+    this._roundedRectPath(ctx, pillX, pillY, pillW, pillH, 999);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#d1fae5';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, p.x, pillY + pillH * 0.5 + 0.5);
+    ctx.restore();
+  }
+
+  // ===========================================================================
+  // Interactive Debug Collision Hitbox & Boundary Outlines
+  // ===========================================================================
+  _renderCollisionInspector(ctx, s) {
+    const boxes = getSceneCollisionBoxes(s);
+    if (!boxes.length) return;
+
+    ctx.save();
+    for (let i = 0; i < boxes.length; i++) {
+      const box = boxes[i];
+      this._drawCollisionBoxShape(ctx, box, false);
+    }
+
+    // Highlight hovered collider in glowing gold when Interactive Inspector is active
+    if (this.debugOverlays.showCollisionInspector && this._hoveredCollider) {
+      ctx.save();
+      ctx.shadowColor = 'rgba(250, 204, 21, 0.85)';
+      ctx.shadowBlur = 10;
+      this._drawCollisionBoxShape(ctx, this._hoveredCollider, true);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  _drawCollisionBoxShape(ctx, box, isHovered) {
+    const cat = String(box.category || '').toLowerCase();
+
+    if (box.shape === 'segment') {
+      const p1 = this.battleFtToScreen(box.x1, box.y1);
+      const p2 = this.battleFtToScreen(box.x2, box.y2);
+      ctx.save();
+      ctx.lineCap = 'round';
+      if (isHovered) {
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 4.2;
+        ctx.setLineDash([]);
+      } else if (cat === 'window') {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 3.0;
+        ctx.setLineDash([7, 4]);
+      } else if (cat === 'door') {
+        ctx.strokeStyle = box.open ? '#4ade80' : '#f59e0b';
+        ctx.lineWidth = 4.0;
+        ctx.setLineDash(box.open ? [5, 4] : []);
+      } else {
+        ctx.strokeStyle = '#f87171';
+        ctx.lineWidth = 3.5;
+        ctx.setLineDash([]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Tiny sight-through diamond at midpoint of glass windows
+      if (cat === 'window') {
+        const mx = (p1.x + p2.x) * 0.5;
+        const my = (p1.y + p2.y) * 0.5;
+        const ds = isHovered ? 6 : 4.5;
+        ctx.fillStyle = isHovered ? '#fef08a' : '#38bdf8';
+        ctx.strokeStyle = '#08101c';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - ds);
+        ctx.lineTo(mx + ds, my);
+        ctx.lineTo(mx, my + ds);
+        ctx.lineTo(mx - ds, my);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Resolve palette for rect & circle hitboxes
+    let fillStyle = 'rgba(251, 146, 60, 0.24)';
+    let strokeStyle = '#fb923c';
+    let dashed = false;
+
+    if (box.sittable || cat === 'chair' || cat === 'bench') {
+      fillStyle = 'rgba(52, 211, 153, 0.16)';
+      strokeStyle = '#34d399';
+      dashed = true;
+    } else if (cat === 'tree') {
+      fillStyle = 'rgba(163, 230, 53, 0.16)';
+      strokeStyle = '#a3e635';
+    } else if (cat === 'rock' || cat === 'water') {
+      fillStyle = 'rgba(96, 165, 250, 0.18)';
+      strokeStyle = '#60a5fa';
+    } else if (cat === 'counter' || cat === 'table' || cat === 'hearth' || cat === 'prop') {
+      fillStyle = 'rgba(251, 146, 60, 0.24)';
+      strokeStyle = '#fb923c';
+    }
+
+    ctx.save();
+    ctx.fillStyle = isHovered ? 'rgba(254, 240, 138, 0.22)' : fillStyle;
+    ctx.strokeStyle = isHovered ? '#fef08a' : strokeStyle;
+    ctx.lineWidth = isHovered ? 3.2 : 1.9;
+    ctx.setLineDash(!isHovered && dashed ? [5, 3] : []);
+
+    if (box.shape === 'circle') {
+      const p = this.battleFtToScreen(box.x, box.y);
+      const rPx = Math.max(3, (box.r || 1.5) * this.pxPerFt);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      const p = this.battleFtToScreen(box.x, box.y);
+      const wPx = Math.max(3, box.w * this.pxPerFt);
+      const hPx = Math.max(3, box.h * this.pxPerFt);
+      ctx.beginPath();
+      ctx.rect(p.x, p.y, wPx, hPx);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Small crisp seat-center dot for sittable chairs & benches
+    if (box.sittable && box.seatPos) {
+      const sp = this.battleFtToScreen(box.seatPos.x, box.seatPos.y);
+      ctx.fillStyle = isHovered ? '#fef08a' : '#34d399';
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, isHovered ? 3.4 : 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // ===========================================================================
+  // Sleek Dark-Glass Interactive Hitbox Inspector Tooltip Card
+  // ===========================================================================
+  _renderInspectorTooltip(ctx, box) {
+    if (!box) return;
+    const pad = 11;
+    const cardW = 286;
+    const cardH = 98;
+    const margin = 14;
+
+    let cx = this.pointer.x + 18;
+    let cy = this.pointer.y + 18;
+    if (cx + cardW + margin > this.width) cx = this.pointer.x - cardW - 18;
+    if (cy + cardH + margin > this.height) cy = this.pointer.y - cardH - 18;
+    cx = Math.max(margin, Math.min(this.width - cardW - margin, cx));
+    cy = Math.max(margin, Math.min(this.height - cardH - margin, cy));
+
+    const doorSuffix = box.category === 'door' ? (box.open ? ' (Open)' : ' (Closed)') : '';
+    const title = `${box.label || box.id}${doorSuffix}`;
+    const subtitle = `ID: ${box.id} · Category: ${box.category}`;
+
+    let geomText = '';
+    if (box.shape === 'circle') {
+      geomText = `Circle (${box.x.toFixed(1)}, ${box.y.toFixed(1)}) ft · r ${box.r.toFixed(1)} ft`;
+    } else if (box.shape === 'segment') {
+      const lenFt = Math.hypot(box.x2 - box.x1, box.y2 - box.y1);
+      geomText = `(${box.x1.toFixed(1)}, ${box.y1.toFixed(1)}) → (${box.x2.toFixed(1)}, ${box.y2.toFixed(1)}) · len ${lenFt.toFixed(1)} ft`;
+    } else {
+      geomText = `Rect (${box.x.toFixed(1)}, ${box.y.toFixed(1)}) ft · ${box.w.toFixed(1)} × ${box.h.toFixed(1)} ft`;
+    }
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(8, 12, 20, 0.94)';
+    ctx.strokeStyle = 'rgba(254, 240, 138, 0.72)';
+    ctx.lineWidth = 1.4;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 16;
+    this._roundedRectPath(ctx, cx, cy, cardW, cardH, 10);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.stroke();
+
+    // Title
+    ctx.font = '700 12px Inter, sans-serif';
+    ctx.fillStyle = '#fef08a';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(title.slice(0, 36), cx + pad, cy + 9);
+
+    // Subtitle
+    ctx.font = '500 10px Inter, sans-serif';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(subtitle.slice(0, 44), cx + pad, cy + 26);
+
+    // Pill row: Move | Sight | Sit
+    const pills = [
+      {
+        text: box.blocksMovement ? 'Move: BLOCKED' : 'Move: OPEN',
+        bg: box.blocksMovement ? 'rgba(239, 68, 68, 0.22)' : 'rgba(34, 197, 94, 0.20)',
+        border: box.blocksMovement ? 'rgba(248, 113, 113, 0.65)' : 'rgba(74, 222, 128, 0.65)',
+        fg: box.blocksMovement ? '#fecaca' : '#bbf7d0',
+      },
+      {
+        text: box.blocksSight ? 'Sight: BLOCKED' : 'Sight: CLEAR',
+        bg: box.blocksSight ? 'rgba(245, 158, 11, 0.22)' : 'rgba(56, 189, 248, 0.20)',
+        border: box.blocksSight ? 'rgba(251, 191, 36, 0.65)' : 'rgba(56, 189, 248, 0.65)',
+        fg: box.blocksSight ? '#fde68a' : '#bae6fd',
+      },
+      {
+        text: box.sittable ? 'Sit: YES 🪑' : 'Sit: NO',
+        bg: box.sittable ? 'rgba(52, 211, 153, 0.22)' : 'rgba(100, 116, 139, 0.20)',
+        border: box.sittable ? 'rgba(52, 211, 153, 0.70)' : 'rgba(148, 163, 184, 0.35)',
+        fg: box.sittable ? '#a7f3d0' : '#cbd5e1',
+      },
+    ];
+
+    let px = cx + pad;
+    const py = cy + 44;
+    ctx.font = '700 9.5px Inter, sans-serif';
+    for (let i = 0; i < pills.length; i++) {
+      const pill = pills[i];
+      const pw = Math.ceil(ctx.measureText(pill.text).width) + 12;
+      ctx.fillStyle = pill.bg;
+      ctx.strokeStyle = pill.border;
+      ctx.lineWidth = 1;
+      this._roundedRectPath(ctx, px, py, pw, 18, 999);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pill.fg;
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pill.text, px + 6, py + 9.5);
+      px += pw + 6;
+    }
+
+    // Exact Geometry in Feet
+    ctx.font = '600 10px monospace';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.textBaseline = 'top';
+    ctx.fillText(geomText.slice(0, 44), cx + pad, cy + 72);
+    ctx.restore();
+  }
+
+  // ===========================================================================
+  // 3-State Fog of War Diagnostic Overlay (ABOVE Fog of War)
+  // ===========================================================================
+  _renderFogDiagnosticLayer(ctx, tl, visPoly) {
+    ctx.save();
+
+    // 1. Subtle translucent 3-state exploration cell tint grid
+    if (this._fogGrid) {
+      const cs = this._fogGrid.cellSizeFt;
+      const cellPx = cs * this.pxPerFt;
+      for (let r = 0; r < this._fogGrid.rows; r++) {
+        const rowOff = r * this._fogGrid.cols;
+        const sy = tl.y + r * cellPx;
+        for (let c = 0; c < this._fogGrid.cols; c++) {
+          const state = this._fogGrid.cells[rowOff + c];
+          const sx = tl.x + c * cellPx;
+          if (state === FOG_STATE.UNEXPLORED) {
+            ctx.fillStyle = 'rgba(168, 85, 247, 0.14)';
+          } else if (state === FOG_STATE.EXPLORED) {
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+          } else {
+            ctx.fillStyle = 'rgba(52, 211, 153, 0.10)';
+          }
+          ctx.fillRect(sx, sy, cellPx, cellPx);
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+          ctx.lineWidth = 0.6;
+          ctx.strokeRect(sx, sy, cellPx, cellPx);
+        }
+      }
+    }
+
+    // 2. Bright cyan visibility polygon perimeter + crisp corner vertices
+    if (Array.isArray(visPoly) && visPoly.length >= 3) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      const first = this.battleFtToScreen(visPoly[0].x, visPoly[0].y);
+      ctx.moveTo(first.x, first.y);
+      for (let i = 1; i < visPoly.length; i++) {
+        const pt = this.battleFtToScreen(visPoly[i].x, visPoly[i].y);
+        ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.closePath();
+      ctx.stroke();
+
+      ctx.fillStyle = '#e0f2fe';
+      for (let i = 0; i < visPoly.length; i++) {
+        const pt = this.battleFtToScreen(visPoly[i].x, visPoly[i].y);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 3. Highlight active window sight portals (transparent glass segments)
+    for (const w of this.scene?.walls || []) {
+      if (w.type !== 'window') continue;
+      const p1 = this.battleFtToScreen(w.x1, w.y1);
+      const p2 = this.battleFtToScreen(w.x2, w.y2);
+      const mx = (p1.x + p2.x) * 0.5;
+      const my = (p1.y + p2.y) * 0.5;
+
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.lineWidth = 4.0;
+      ctx.shadowColor = 'rgba(56, 189, 248, 0.85)';
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      ctx.fillStyle = '#082f49';
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - 6);
+      ctx.lineTo(mx + 6, my);
+      ctx.lineTo(mx, my + 6);
+      ctx.lineTo(mx - 6, my);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 4. Compact non-intrusive diagnostic legend chip below the top-left compass
+    const legendText = 'FoW Diagnostic:  Violet Unexplored · Cyan Explored · Emerald Visible · ◇ Window Portal';
+    ctx.font = '600 10.5px Inter, sans-serif';
+    const lw = ctx.measureText(legendText).width + 20;
+    const lx = 16;
+    const ly = 56;
+    ctx.fillStyle = 'rgba(8, 12, 20, 0.86)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.50)';
+    ctx.lineWidth = 1;
+    this._roundedRectPath(ctx, lx, ly, lw, 24, 999);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#bae6fd';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(legendText, lx + 10, ly + 12.5);
+
+    ctx.restore();
+  }
+
+  // ===========================================================================
+  // Seamless Chunk Edge-Portal Directional Hints (Within 14 ft of Open Border)
+  // ===========================================================================
+  _renderChunkEdgeHints(ctx, s, viewerPos, nowMs) {
+    const wFt = s.widthFt || 120;
+    const hFt = s.heightFt || 90;
+    const thresholdFt = 14;
+
+    const isBorderOpen = (dir) => {
+      if (!s.openBorders) return true;
+      if (Array.isArray(s.openBorders)) return s.openBorders.includes(dir);
+      if (typeof s.openBorders === 'object') return s.openBorders[dir] !== false;
+      return true;
+    };
+
+    const pulse = 0.72 + Math.sin(nowMs * 0.0065) * 0.28;
+    const bob = Math.sin(nowMs * 0.0065) * 3.2;
+
+    const hints = [];
+    if (viewerPos.y <= thresholdFt && isBorderOpen('north')) {
+      const dist = Math.max(0, viewerPos.y);
+      hints.push({
+        label: '↑ North',
+        fx: Math.max(12, Math.min(wFt - 12, viewerPos.x)),
+        fy: 3.4,
+        ox: 0,
+        oy: -bob,
+        alpha: Math.min(1, Math.max(0.32, (thresholdFt - dist) / 10)) * pulse,
+      });
+    }
+    if (viewerPos.y >= hFt - thresholdFt && isBorderOpen('south')) {
+      const dist = Math.max(0, hFt - viewerPos.y);
+      hints.push({
+        label: '↓ South',
+        fx: Math.max(12, Math.min(wFt - 12, viewerPos.x)),
+        fy: hFt - 3.4,
+        ox: 0,
+        oy: bob,
+        alpha: Math.min(1, Math.max(0.32, (thresholdFt - dist) / 10)) * pulse,
+      });
+    }
+    if (viewerPos.x <= thresholdFt && isBorderOpen('west')) {
+      const dist = Math.max(0, viewerPos.x);
+      hints.push({
+        label: '← West',
+        fx: 5.0,
+        fy: Math.max(10, Math.min(hFt - 10, viewerPos.y)),
+        ox: -bob,
+        oy: 0,
+        alpha: Math.min(1, Math.max(0.32, (thresholdFt - dist) / 10)) * pulse,
+      });
+    }
+    if (viewerPos.x >= wFt - thresholdFt && isBorderOpen('east')) {
+      const dist = Math.max(0, wFt - viewerPos.x);
+      hints.push({
+        label: '→ East',
+        fx: wFt - 5.0,
+        fy: Math.max(10, Math.min(hFt - 10, viewerPos.y)),
+        ox: bob,
+        oy: 0,
+        alpha: Math.min(1, Math.max(0.32, (thresholdFt - dist) / 10)) * pulse,
+      });
+    }
+
+    if (hints.length === 0) return;
+
+    ctx.save();
+    ctx.font = '700 11.5px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let i = 0; i < hints.length; i++) {
+      const h = hints[i];
+      const sp = this.battleFtToScreen(h.fx, h.fy);
+      const sx = sp.x + h.ox;
+      const sy = sp.y + h.oy;
+      const pillW = ctx.measureText(h.label).width + 20;
+      const pillH = 24;
+
+      ctx.globalAlpha = h.alpha;
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.86)';
+      ctx.strokeStyle = 'rgba(235, 208, 150, 0.88)';
+      ctx.lineWidth = 1.4;
+      this._roundedRectPath(ctx, sx - pillW * 0.5, sy - pillH * 0.5, pillW, pillH, 999);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillText(h.label, sx, sy + 0.5);
+    }
+    ctx.restore();
+  }
+
+  // ===========================================================================
+  // Smooth Brief Chunk Arrival Crossfade Vignette & Banner
+  // ===========================================================================
+  _renderChunkCrossfade(ctx) {
+    const alpha = Math.max(0, Math.min(1, this._chunkFadeAlpha));
+    if (alpha <= 0.005) return;
+
+    ctx.save();
+    ctx.fillStyle = `rgba(5, 8, 14, ${(alpha * 0.88).toFixed(3)})`;
+    ctx.fillRect(0, 0, this.width, this.height);
+
+    const cx = this.width * 0.5;
+    const cy = this.height * 0.48;
+    const vg = ctx.createRadialGradient(cx, cy, this.width * 0.12, cx, cy, Math.max(this.width, this.height) * 0.65);
+    vg.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vg.addColorStop(1, `rgba(2, 4, 8, ${(alpha * 0.65).toFixed(3)})`);
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, this.width, this.height);
+
+    if (this._lastTransitionLabel) {
+      const textAlpha = Math.min(1, alpha * 1.45);
+      ctx.globalAlpha = textAlpha;
+      ctx.font = '700 20px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const label = this._lastTransitionLabel;
+      const w = Math.max(200, ctx.measureText(label).width + 48);
+
+      ctx.strokeStyle = 'rgba(235, 208, 150, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - w * 0.5, cy - 22);
+      ctx.lineTo(cx + w * 0.5, cy - 22);
+      ctx.moveTo(cx - w * 0.5, cy + 22);
+      ctx.lineTo(cx + w * 0.5, cy + 22);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(6, 9, 15, 0.85)';
+      ctx.fillText(label, cx + 1, cy + 1);
+      ctx.fillStyle = '#f5e6c4';
+      ctx.fillText(label, cx, cy);
+    }
+    ctx.restore();
+  }
+
+  _renderDebugBoundaries(ctx, s) {
+    this._renderCollisionInspector(ctx, s);
   }
 }

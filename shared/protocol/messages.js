@@ -23,6 +23,9 @@ export const MSG = Object.freeze({
   SCENE_PATCH: 'scene_patch',
   DOOR_TOGGLE: 'door_toggle',
   WORLD_SWAPPED: 'world_swapped',
+  SIT_CHAIR: 'sit_chair',
+  CHUNK_TRANSITION: 'chunk_transition',
+  WORLD_TIME_SYNC: 'world_time_sync',
 
   // Speech Bubbles, AI Story Hook, Dice & Social
   CHAT_SEND: 'chat_send',
@@ -64,6 +67,7 @@ export const MSG = Object.freeze({
   DEBUG_BOT_SWARM: 'debug_bot_swarm',
   DEBUG_FORCE_STUCK: 'debug_force_stuck',
   DEBUG_TELEMETRY: 'debug_telemetry',
+  DEBUG_SET_TIME: 'debug_set_time',
 });
 
 export function makePacket(type, payload = {}, reqId = null) {

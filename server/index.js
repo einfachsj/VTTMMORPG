@@ -20,6 +20,7 @@ import { TradeMarketService } from './mmo/trade-market.js';
 import { createApiRouter } from './routes/api-routes.js';
 import { createStoryDirectorFromConfig } from './ai/story-director-hook.js';
 import { generateWorld } from '../shared/world/world-generator.js';
+import { chunkKeyFromCoords, parseChunkCoordsFromSceneId } from '../shared/world/world-chunks.js';
 import { MSG, makePacket } from '../shared/protocol/messages.js';
 import { rollDice } from '../shared/pf2e/math.js';
 import {
@@ -82,6 +83,8 @@ export function serializeEntityForClient(ent) {
   return {
     ...ent,
     alive: isAlive,
+    seatedOn: ent.seatedOn || null,
+    seatedLabel: ent.seatedLabel || null,
     rt: compactRt,
   };
 }
@@ -167,6 +170,7 @@ export function createVttServer(configOverrides = {}) {
   function broadcastSceneDelta(sceneId, extra = {}) {
     const aoiRadius = Number(config.gameConfig?.server?.aoiRadiusFt || 115);
     const telegraphs = shardManager.getTelegraphs(sceneId);
+    const worldTime = shardManager.getWorldTimeState();
     for (const c of clients.values()) {
       if (c.sceneId !== sceneId || c.ws.readyState !== WebSocket.OPEN) continue;
       const found = shardManager.findEntity(c.id);
@@ -178,6 +182,9 @@ export function createVttServer(configOverrides = {}) {
         sceneId,
         entities: visible,
         telegraphs,
+        worldTime,
+        fullSnapshot: true,
+        partial: false,
         ...extra,
       });
     }
@@ -283,6 +290,7 @@ export function createVttServer(configOverrides = {}) {
       chatHistory: store.listChatMessages(20),
       combat: combatState.encounter,
       worldPaused: shardManager.worldPaused,
+      worldTime: shardManager.getWorldTimeState(),
     });
 
     ws.on('message', async (raw) => {
@@ -312,6 +320,7 @@ export function createVttServer(configOverrides = {}) {
           if (p.appearance || charDoc?.appearance) found.entity.appearance = p.appearance || charDoc.appearance;
           broadcastScene(client.sceneId, MSG.WORLD_DELTA, {
             sceneId: client.sceneId,
+            partial: true,
             entities: [serializeEntityForClient(found.entity)],
             telegraphs: shardManager.getTelegraphs(client.sceneId),
           });
@@ -324,6 +333,7 @@ export function createVttServer(configOverrides = {}) {
         const targetScene = String(p.sceneId || config.startMapId || 'tavern_unterwegs');
         const prevEnt = shardManager.findEntity(client.id)?.entity;
         const res = shardManager.joinEntity(targetScene, {
+          ...(prevEnt || {}),
           id: client.id,
           kind: 'player',
           disposition: 'player',
@@ -335,6 +345,8 @@ export function createVttServer(configOverrides = {}) {
           appearance: prevEnt?.appearance || { tokenTier: 'normal' },
           x: Number.isFinite(p.x) ? p.x : undefined,
           y: Number.isFinite(p.y) ? p.y : undefined,
+          seatedOn: null,
+          seatedLabel: null,
         });
         client.sceneId = res.shard.id;
         sendTo(ws, MSG.SCENE_SNAPSHOT, {
@@ -344,7 +356,99 @@ export function createVttServer(configOverrides = {}) {
             .map(serializeEntityForClient),
           telegraphs: shardManager.getTelegraphs(client.sceneId),
           combat: combatState.encounter,
+          worldTime: shardManager.getWorldTimeState(),
         }, reqId);
+        return;
+      }
+
+      if (t === MSG.CHUNK_TRANSITION) {
+        const prevFound = shardManager.findEntity(client.id);
+        const prevEnt = prevFound?.entity;
+        const prevScene = prevFound?.shard?.scene;
+        const prevSceneId = client.sceneId;
+        const fromCoords = prevScene?.chunkCoords || parseChunkCoordsFromSceneId(prevSceneId) || { cx: 0, cy: 0 };
+
+        const hasCoords = (
+          p.cx !== undefined && p.cx !== null &&
+          p.cy !== undefined && p.cy !== null &&
+          Number.isFinite(Number(p.cx)) && Number.isFinite(Number(p.cy))
+        );
+        const targetSceneId = hasCoords
+          ? chunkKeyFromCoords(Number(p.cx), Number(p.cy))
+          : String(p.sceneId || config.startMapId || 'tavern_unterwegs');
+
+        const res = shardManager.joinEntity(targetSceneId, {
+          ...(prevEnt || {}),
+          id: client.id,
+          kind: 'player',
+          disposition: 'player',
+          name: client.name,
+          color: client.color,
+          charId: client.charId,
+          ancestryId: prevEnt?.ancestryId || 'human',
+          portrait: prevEnt?.portrait || './assets/tokens/hero_human.png',
+          appearance: prevEnt?.appearance || { tokenTier: 'normal' },
+          x: p.x !== undefined && p.x !== null && Number.isFinite(Number(p.x)) ? Number(p.x) : undefined,
+          y: p.y !== undefined && p.y !== null && Number.isFinite(Number(p.y)) ? Number(p.y) : undefined,
+          seatedOn: null,
+          seatedLabel: null,
+        });
+
+        client.sceneId = res.shard.id;
+        const targetCoords = res.shard.scene?.chunkCoords || parseChunkCoordsFromSceneId(res.shard.id) || { cx: 0, cy: 0 };
+        const transition = {
+          direction: p.direction || 'warp',
+          fromCx: fromCoords.cx,
+          fromCy: fromCoords.cy,
+          targetCx: targetCoords.cx,
+          targetCy: targetCoords.cy,
+          targetSceneId: res.shard.id,
+          spawnX: res.entity.x,
+          spawnY: res.entity.y,
+        };
+
+        sendTo(ws, MSG.SCENE_SNAPSHOT, {
+          scene: res.shard.scene,
+          entities: shardManager
+            .getAoiEntities(client.sceneId, res.entity.x, res.entity.y, aoiRadius)
+            .map(serializeEntityForClient),
+          telegraphs: shardManager.getTelegraphs(client.sceneId),
+          combat: combatState.encounter,
+          worldTime: shardManager.getWorldTimeState(),
+          transition,
+        }, reqId);
+
+        broadcastScene(res.shard.id, MSG.WORLD_DELTA, {
+          sceneId: res.shard.id,
+          partial: true,
+          entities: [serializeEntityForClient(res.entity)],
+          telegraphs: shardManager.getTelegraphs(res.shard.id),
+        });
+        if (prevSceneId && prevSceneId !== res.shard.id) {
+          broadcastSceneDelta(prevSceneId);
+        }
+        return;
+      }
+
+      if (t === MSG.SIT_CHAIR) {
+        const seatArg = (p.stand === true || p.seatId === null || p.seatId === 'stand')
+          ? 'stand'
+          : (p.seatId ?? 'nearest');
+        const res = shardManager.sitEntityOnSeat(client.id, seatArg);
+        if (!res?.ok) {
+          sendTo(ws, MSG.ERROR, {
+            error: res?.error || 'Unable to sit on seat.',
+            reason: 'sit_failed',
+            seatId: seatArg,
+          }, reqId);
+          return;
+        }
+        broadcastScene(client.sceneId, MSG.WORLD_DELTA, {
+          sceneId: client.sceneId,
+          partial: true,
+          entities: [serializeEntityForClient(res.entity)],
+          telegraphs: shardManager.getTelegraphs(client.sceneId),
+        });
         return;
       }
 
@@ -371,8 +475,36 @@ export function createVttServer(configOverrides = {}) {
           facingRad,
         });
         if (moved) {
+          if (!wallBypass) {
+            const tr = shardManager.checkEdgeChunkTransition(client.id);
+            if (tr?.transitioned) {
+              const prevSceneId = client.sceneId;
+              client.sceneId = tr.shard.id;
+              sendTo(ws, MSG.SCENE_SNAPSHOT, {
+                scene: tr.shard.scene,
+                entities: shardManager
+                  .getAoiEntities(client.sceneId, tr.entity.x, tr.entity.y, aoiRadius)
+                  .map(serializeEntityForClient),
+                telegraphs: shardManager.getTelegraphs(client.sceneId),
+                combat: combatState.encounter,
+                worldTime: shardManager.getWorldTimeState(),
+                transition: tr.transition,
+              }, reqId);
+              broadcastScene(tr.shard.id, MSG.WORLD_DELTA, {
+                sceneId: tr.shard.id,
+                partial: true,
+                entities: [serializeEntityForClient(tr.entity)],
+                telegraphs: shardManager.getTelegraphs(tr.shard.id),
+              });
+              if (prevSceneId && prevSceneId !== tr.shard.id) {
+                broadcastSceneDelta(prevSceneId);
+              }
+              return;
+            }
+          }
           broadcastScene(client.sceneId, MSG.WORLD_DELTA, {
             sceneId: client.sceneId,
+            partial: true,
             entities: [serializeEntityForClient(moved.entity)],
             telegraphs: shardManager.getTelegraphs(client.sceneId),
             collided: moved.collided,
@@ -388,8 +520,36 @@ export function createVttServer(configOverrides = {}) {
           : null;
         const moved = shardManager.moveEntity(client.id, Number(p.x), Number(p.y), { wallBypass, facingRad });
         if (moved) {
+          if (!wallBypass) {
+            const tr = shardManager.checkEdgeChunkTransition(client.id);
+            if (tr?.transitioned) {
+              const prevSceneId = client.sceneId;
+              client.sceneId = tr.shard.id;
+              sendTo(ws, MSG.SCENE_SNAPSHOT, {
+                scene: tr.shard.scene,
+                entities: shardManager
+                  .getAoiEntities(client.sceneId, tr.entity.x, tr.entity.y, aoiRadius)
+                  .map(serializeEntityForClient),
+                telegraphs: shardManager.getTelegraphs(client.sceneId),
+                combat: combatState.encounter,
+                worldTime: shardManager.getWorldTimeState(),
+                transition: tr.transition,
+              }, reqId);
+              broadcastScene(tr.shard.id, MSG.WORLD_DELTA, {
+                sceneId: tr.shard.id,
+                partial: true,
+                entities: [serializeEntityForClient(tr.entity)],
+                telegraphs: shardManager.getTelegraphs(tr.shard.id),
+              });
+              if (prevSceneId && prevSceneId !== tr.shard.id) {
+                broadcastSceneDelta(prevSceneId);
+              }
+              return;
+            }
+          }
           broadcastScene(client.sceneId, MSG.WORLD_DELTA, {
             sceneId: client.sceneId,
+            partial: true,
             entities: [serializeEntityForClient(moved.entity)],
             telegraphs: shardManager.getTelegraphs(client.sceneId),
             collided: moved.collided,
@@ -587,6 +747,13 @@ export function createVttServer(configOverrides = {}) {
         if (st) {
           broadcastScene(st.shard.id, MSG.TOKEN_TELEPORT, { entityId: st.entity.id, x: st.entity.x, y: st.entity.y, reason: 'debug_stuck' });
         }
+        return;
+      }
+
+      if (t === MSG.DEBUG_SET_TIME) {
+        const worldTime = shardManager.setWorldTime(p);
+        broadcastAll(MSG.WORLD_TIME_SYNC, { worldTime });
+        return;
       }
     });
 
@@ -617,6 +784,7 @@ export function createVttServer(configOverrides = {}) {
     }
 
     const telemetry = shardManager.getTelemetry();
+    const worldTime = shardManager.getWorldTimeState();
     const aoiRadius = Number(config.gameConfig?.server?.aoiRadiusFt || 115);
     for (const c of clients.values()) {
       if (c.ws.readyState !== WebSocket.OPEN) continue;
@@ -630,6 +798,9 @@ export function createVttServer(configOverrides = {}) {
         entities: visible,
         telegraphs: telegraphsByScene.get(c.sceneId) || shardManager.getTelegraphs(c.sceneId),
         telemetry,
+        worldTime,
+        fullSnapshot: true,
+        partial: false,
       });
     }
   }, 50);

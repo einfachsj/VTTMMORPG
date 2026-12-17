@@ -13,6 +13,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea44f.svg" alt="MIT License" /></a>
   <a href="./ORC_NOTICE.md"><img src="https://img.shields.io/badge/Rules-ORC%20License%20v1.0-c8a45c.svg" alt="ORC License" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-22%2B-339933.svg?logo=node.js&logoColor=white" alt="Node.js 22+" /></a>
+  <a href="https://github.com/einfachsj/VTTMMORPG/wiki"><img src="https://img.shields.io/badge/Docs-GitHub%20Wiki-7c3aed.svg" alt="GitHub Wiki" /></a>
   <a href="./CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-Welcome-3d75b8.svg" alt="Pull Requests Welcome" /></a>
   <a href="https://github.com/einfachsj/VTTMMORPG"><img src="https://img.shields.io/badge/Open%20Source-100%25-0f766e.svg" alt="Open Source" /></a>
 </p>
@@ -21,9 +22,11 @@
 
 ## What Is VTTMMORPG?
 
-**VTTMMORPG** brings deep, crunch-faithful tabletop RPG mechanics into a fluid, real-time multiplayer browser world. There are no rigid square grids and no waiting five minutes for another player to end their turn — every token moves smoothly in exact feet (`1 unit = 1 ft`), weaves around walls and doorways, casts spells through angular window sightlines, and spends regenerating 3-Action Pips in real-time tactical combat.
+**VTTMMORPG** brings deep, crunch-faithful tabletop RPG mechanics into a fluid, real-time multiplayer browser world. There are no rigid square grids and no waiting five minutes for another player to end their turn — every token moves smoothly in exact feet (`1 unit = 1 ft`), weaves around walls, bar counters, tables, and doorways, sits on tavern chairs or campfire logs, explores seamless `120 × 90 ft` connected battlemap chunks across a dynamic Day/Night cycle, casts spells through angular window sightlines, and spends regenerating 3-Action Pips in real-time tactical combat.
 
 Everything runs on pure, zero-build **Node.js 22+ ESM** with built-in SQLite WAL persistence (`node:sqlite`), WebSockets (`ws`), Express 5, and a 60-FPS HTML5 Canvas engine. Clone it, run `npm start`, and host your own realm in under a minute.
+
+> **New!** Browse our full developer & modding documentation on the **[VTTMMORPG GitHub Wiki](https://github.com/einfachsj/VTTMMORPG/wiki)** and see upcoming milestones in [`docs/ROADMAP.md`](./docs/ROADMAP.md).
 
 ---
 
@@ -35,11 +38,12 @@ Everything runs on pure, zero-build **Node.js 22+ ESM** with built-in SQLite WAL
 - **Ground Telegraphs & Degrees of Success**: Animated ground windup shapes (bursts, cones, lines, emanations) paired with exact **4 Degrees of Success** (`Critical Success`, `Success`, `Failure`, `Critical Failure`), `±10` critical thresholds, Nat-20/Nat-1 shifts, non-stacking bonus/penalty resolution (`circumstance`, `item`, `status`, `untyped`), `45+` conditions, resistances/weaknesses/immunities, Shield Block, Persistent Damage, and Dying/Wounded/Hero Points.
 - **Autonomous 20Hz Monster AI**: Server-authoritative enemies patrol, detect targets through line-of-sight, broadcast ground telegraphs, flank, pursue, and leash smoothly at 20 ticks per second.
 
-### Gridless World, Fog of War & 1:1 V2 World Globe (`shared/world/`)
-- **Standard 3-State Fog of War**: Crisp separation between **Unexplored** shroud, **Explored Memory** dim map state, and **Active Line-of-Sight** visibility.
-- **Window Viewing Angles & Dynamic Architecture**: Raycasted 2D visibility polygons with realistic angular sightlines through windows, toggleable doors, walls, Darkvision, and Low-Light Vision.
-- **1:1 V2 World Globe & 5-Stage LOD Pyramid**: Seamlessly zoom from a 3D equirectangular planet globe through Continent, Region, and Local views straight down into exact-feet (`ft`) gridless battle maps.
-- **Hot-Swappable `WorldPack` Worlds**: Upload and calibrate custom world maps and battle scenes live in the browser without restarting the server.
+### Seamless World Chunks, Day/Night Filter, Fog of War & Collision Boxes (`shared/world/`)
+- **Standardized `120 × 90 ft` World Chunk Streaming**: Walk seamlessly off any open North, South, East, or West map border to transition across **5 handcrafted cohesive battlemaps** (`(0,0)` Wayfarer Tavern, `(0,1)` South Forest Road, `(1,0)` East Woodland Glade, `(-1,0)` West Forest Brook & Bridge, `(0,-1)` North Pine Ridge & Ruined Watchtower) plus an **infinite deterministic procedural frontier** for any `(cx, cy)` coordinate.
+- **Dynamic 24-Hour Day/Night Atmospheric Filter (`shared/world/day-night.js`)**: Multi-pass offscreen lighting pipeline (`multiply` sky color-grade + warm flickering hearth/lantern/campfire light pools) that transforms every battlemap seamlessly across **Dawn, Day, Dusk, and Night** — synchronized server-wide and controllable live in `F3`.
+- **Per-Object Collision Boxes & Sittable Props**: Every wall, glass window, door, bar counter, table, boulder, tree, and water pool carries an explicit Collision Box hitbox (`blocksMovement`, `blocksSight`, `category`). Click any tavern chair, bar stool, hall bench, or campfire log — or press `E` nearby — to sit smoothly, and press `WASD` to stand back up.
+- **Standard 3-State Fog of War & Interactive `F3` Hitbox/FoW Inspector**: Crisp separation between **Unexplored**, **Explored Memory**, and **Active Line-of-Sight** visibility with oblique window viewing angles, plus a dedicated `F3` Debug Layer that visualizes all object Collision Boxes and 3-state FoW cells with live interactive hover tooltips.
+- **1:1 V2 World Globe, 5-Stage LOD Pyramid & Hot-Swappable `WorldPack`**: Zoom from a 3D equirectangular globe through Continent, Region, and Local views straight into gridless battle maps, or hot-swap custom world maps in-browser.
 
 ### Fullscreen Character Creator & Strict Rule Coach
 - **Guided Fullscreen Character Creator**: Build level 1–20 heroes across **16 Ancestries + Heritages**, **30+ Backgrounds**, **23 Classes**, **17 Skills**, **4 Spellcasting Traditions**, and Feats with prerequisite AST verification and 2-feat dedication locks — complete with a live token preview.
@@ -49,7 +53,7 @@ Everything runs on pure, zero-build **Node.js 22+ ESM** with built-in SQLite WAL
 - **Integer Copper-Piece (`cp`) Economy**: Zero floating-point drift across `cp / sp / gp / pp`, item-level price curves (Levels 0–20), Settlement Levels, Earn Income, and Remaster Crafting.
 - **Atomic P2P Escrow & Auction House**: Dual-lock, SHA-256 offer-hashed peer-to-peer trading with anti-duplication guarantees alongside a regional Auction House featuring OHLC & volume price charts.
 - **Modular AI Story-Director Hook (`server/ai/story-director-hook.js`)**: Runs 100% offline in pass-through mode by default, with a clean timeout-guarded async provider interface so you can plug in Ollama, llama.cpp, OpenAI-compatible APIs, or custom quest engines.
-- **Admin Dashboard (`/admin`) & `F3` Live Debug HUD**: Manage live players, unstuck tokens, inspect telemetry, swap worlds, audit economy metrics, and run live combat/AI/bot-swarm stress tests directly in-browser.
+- **Admin Dashboard (`/admin`) & `F3` Live Debug HUD**: Manage live players, unstuck tokens, inspect hitboxes & FoW cells, scrub Day/Night time, jump across world chunks, audit economy metrics, and run live combat/AI/bot-swarm stress tests directly in-browser.
 
 ---
 
@@ -187,9 +191,12 @@ VTTMMORPG/
 └── tests/                     # node:test suites (rules, validator, world, server, combat)
 ```
 
-For deep architectural details, check:
+For deep architectural details & open-source documentation, check:
+- **[VTTMMORPG GitHub Wiki](https://github.com/einfachsj/VTTMMORPG/wiki)** — Full 11-page technical guide (Architecture, Combat, Seamless Chunks, Day/Night Filter, Collision Boxes & FoW, ORC Rules, Economy, AI Hook & Modding)
+- [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Open-source roadmap (`v2.2 → v3.0`) & architecture research summary
+- [`docs/WORLD_CHUNKS_AND_WIKI_PLAN.md`](./docs/WORLD_CHUNKS_AND_WIKI_PLAN.md) — Standardized `120 × 90 ft` chunk streaming, collision box schema & lighting specs
 - [`docs/REALTIME_COMBAT_ARCHITECTURE.md`](./docs/REALTIME_COMBAT_ARCHITECTURE.md) — Real-time 3-action pips, rolling MAP, ground telegraphs & 20Hz AI
-- [`docs/VTTMMORPG_60_AGENT_ROSTER.md`](./docs/VTTMMORPG_60_AGENT_ROSTER.md) — Full 6-Division × 10-Agent engineering blueprint
+- [`docs/VTTMMORPG_60_AGENT_ROSTER.md`](./docs/VTTMMORPG_60_AGENT_ROSTER.md) — Engineering division blueprint
 - [`docs/ASSET_STYLE_GUIDE.md`](./docs/ASSET_STYLE_GUIDE.md) — Visual direction, palette & token pipeline
 - [`GITHUB.md`](./GITHUB.md) — Self-hosting, Docker, reverse proxies & clean release workflow
 
@@ -199,15 +206,16 @@ For deep architectural details, check:
 
 | Input | Action |
 | --- | --- |
-| **`W A S D`** / **Arrow Keys** / **Click-Move** | Smooth gridless movement in exact feet with wall sliding |
+| **`W A S D`** / **Arrow Keys** / **Click-Move** | Smooth gridless movement in exact feet with wall & obstacle sliding + automatic N/S/E/W chunk transitions |
+| **Click Chair / Stool / Log** or **`E`** | Sit on nearby tavern chairs, bar stools, benches, or campfire logs (move via `WASD` to stand up) |
 | **Mouse Wheel** | Continuous zoom across Battle Map, Local, Region, Continent & World Globe LODs |
 | **Right-Click Drag** / **Middle-Click Drag** | Pan camera |
-| **`1` – `9`** / **Action Bar** | Trigger Strikes, Spells, Shield Raise, Stride Burst & tactical abilities |
-| **`Space`** / **Click Door** | Interact / toggle doors & nearby scene objects |
+| **`1` – `5`** / **Action Bar** | Trigger Strike, Power Cleave, Raise Shield, Demoralize & Battle Surge |
+| **Click Door** | Open/close interactive doors and dynamically expand Line of Sight |
 | **`Enter`** | Focus world chat (supports speech bubbles, `/roll 1d20+7`, `/r 2d6+4`, `/unstuck`) |
 | **`C`** | Toggle Character Sheet |
 | **`M`** | Toggle World Globe / Map view |
-| **`F3`** | Open interactive Live Debug & Test Lab HUD |
+| **`F3`** | Open Live Debug HUD (Interactive Hitbox & FoW Hover Inspector, Day/Night Time Scrubber, Chunk Navigator, Bot Swarm & Combat Lab) |
 
 ---
 

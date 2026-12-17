@@ -55,6 +55,9 @@ class VttMmorpgApp {
     this.serverTelemetry = {};
     this.forcedNextDie = null;
     this._pingTimer = null;
+    this._clockTimer = null;
+    this._lastLodName = '';
+    this._compassTextEl = null;
 
     // Live authoritative Real-Time Combat state (updated at 20 Hz without DOM innerHTML churn)
     this.rtState = {
@@ -73,8 +76,10 @@ class VttMmorpgApp {
 
     this.canvas = new CanvasEngine(document.getElementById('vttCanvas'), {
       onLodChange: (lod) => {
+        this._lastLodName = lod?.name || '';
         const loc = document.getElementById('locationBadge');
         if (loc) loc.textContent = this.canvas.mode === 'world' ? lod.name : (this.scene?.name || 'Wayfarer Tavern');
+        this._updateWorldCompassClock();
       },
       onEnterBattleMap: (sceneId) => this.enterBattleMap(sceneId),
       onUnchartedZoom: (_u, _v, name) => {
@@ -92,6 +97,9 @@ class VttMmorpgApp {
       },
       onToggleDoor: (door) => {
         this.sendWs(MSG.DOOR_TOGGLE, { doorId: door.id });
+      },
+      onSitChair: (seatId) => {
+        this.sendWs(MSG.SIT_CHAIR, { seatId });
       },
       onSelectTarget: (tok) => {
         if (tok.disposition === 'hostile' || tok.team === 'enemy') {
@@ -123,10 +131,79 @@ class VttMmorpgApp {
     });
 
     this.debugHud = new DebugHudController(this);
+    this._ensureWorldCompassPill();
     this._spawnForestParticles();
     this._bindUi();
     this._updateRealtimeHud();
+    this._updateWorldCompassClock();
+    this._clockTimer = setInterval(() => this._updateWorldCompassClock(), 1000);
     this._bootstrap();
+  }
+
+  _ensureWorldCompassPill() {
+    const chrome = document.getElementById('inGameChrome');
+    if (!chrome) return;
+
+    // Replace legacy top-left badge visually with unified World Compass & Clock pill (zero overlap)
+    const legacyBadge = chrome.querySelector('.top-left-badge');
+    if (legacyBadge) legacyBadge.classList.add('hidden');
+
+    let pill = document.getElementById('worldCompassPill');
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.id = 'worldCompassPill';
+      pill.className = 'world-compass-pill';
+
+      const textSpan = document.createElement('span');
+      textSpan.id = 'worldCompassText';
+      textSpan.className = 'compass-text';
+      textSpan.textContent = '🧭 Wayfarer Tavern · (0, 0) · 🌙 21:00 Night';
+
+      const debugBtn = document.createElement('button');
+      debugBtn.id = 'btnQuickDebugWorld';
+      debugBtn.type = 'button';
+      debugBtn.className = 'compass-debug-btn';
+      debugBtn.title = 'Open World, Hitbox Inspector, Fog of War & Day/Night Controls (F3)';
+      debugBtn.textContent = '🔍 Debug';
+
+      pill.appendChild(textSpan);
+      pill.appendChild(debugBtn);
+      chrome.insertBefore(pill, chrome.firstChild);
+    }
+
+    this._compassTextEl = document.getElementById('worldCompassText') || pill.querySelector('.compass-text');
+    const debugBtn = document.getElementById('btnQuickDebugWorld') || pill.querySelector('.compass-debug-btn');
+    if (debugBtn) {
+      debugBtn.onclick = () => {
+        this.debugHud.activeTab = 'world';
+        this.debugHud.toggle(true);
+        debugBtn.blur();
+      };
+    }
+  }
+
+  _updateWorldCompassClock() {
+    if (!this._compassTextEl) return;
+    const wt = this.canvas?.worldTime || {};
+    const icon = wt.icon || '🌙';
+    const clockLabel = wt.clockLabel || '21:00';
+    const phaseLabel = wt.phaseLabel || 'Night';
+
+    let nextText;
+    if (this.canvas?.mode === 'world') {
+      const lodName = this._lastLodName || 'World Atlas';
+      nextText = `🌍 ${lodName} · ${icon} ${clockLabel} ${phaseLabel}`;
+    } else {
+      const sceneName = this.scene?.name || 'Wayfarer Tavern';
+      const cc = this.scene?.chunkCoords;
+      const cx = Number.isFinite(cc?.cx) ? cc.cx : 0;
+      const cy = Number.isFinite(cc?.cy) ? cc.cy : 0;
+      nextText = `🧭 ${sceneName} · (${cx}, ${cy}) · ${icon} ${clockLabel} ${phaseLabel}`;
+    }
+
+    if (this._compassTextEl.textContent !== nextText) {
+      this._compassTextEl.textContent = nextText;
+    }
   }
 
   _cacheRealtimeHudDom() {
@@ -231,31 +308,61 @@ class VttMmorpgApp {
         if (p.gameConfig) this._applyGameConfig(p.gameConfig);
         if (p.world) { this.world = p.world; this.canvas.setWorld(p.world); }
         if (p.scenes) this.scenes = p.scenes;
+        if (p.worldTime) this.canvas.setWorldTime(p.worldTime);
         if (p.scene) { this.scene = p.scene; this.canvas.enterBattleMap(p.scene); }
         if (Array.isArray(p.entities)) this.canvas.entities = p.entities;
         if (Array.isArray(p.telegraphs)) this.canvas.telegraphs = p.telegraphs;
         if (p.combat) { this.combat = p.combat; this.canvas.combat = p.combat; }
         this._syncOwnRealtimeEntity();
         this.renderMinimalHud();
+        this._updateWorldCompassClock();
       } else if (t === MSG.PONG) {
         this.rttMs = Math.max(1, Date.now() - (p.clientTs || Date.now()));
       } else if (t === MSG.SCENE_SNAPSHOT) {
-        if (p.scene) { this.scene = p.scene; this.canvas.enterBattleMap(p.scene); }
+        if (p.worldTime) this.canvas.setWorldTime(p.worldTime);
+        if (p.scene) {
+          this.scene = p.scene;
+          const idx = this.scenes.findIndex((s) => s.id === p.scene.id);
+          if (idx >= 0) this.scenes[idx] = p.scene;
+          else this.scenes.push(p.scene);
+          this.canvas.enterBattleMap(p.scene);
+        }
         if (Array.isArray(p.entities)) this.canvas.entities = p.entities;
         this.canvas.telegraphs = Array.isArray(p.telegraphs) ? p.telegraphs : [];
         if (p.combat) { this.combat = p.combat; this.canvas.combat = p.combat; }
+        if (p.transition) {
+          this.canvas.triggerChunkCrossfade(p.scene?.name || '');
+          const cc = p.scene?.chunkCoords;
+          const coordText = cc ? ` (${cc.cx}, ${cc.cy})` : '';
+          this.toast(`🧭 Entered ${p.scene?.name || 'New Region'}${coordText}`);
+        }
         this._syncOwnRealtimeEntity();
         this.renderMinimalHud();
+        this._updateWorldCompassClock();
+        if (this.debugHud.open && this.debugHud.activeTab === 'world') {
+          this.debugHud.render();
+        }
+      } else if (t === MSG.WORLD_TIME_SYNC) {
+        const wt = p.worldTime || p;
+        if (wt) this.canvas.setWorldTime(wt);
+        this._updateWorldCompassClock();
+        if (this.debugHud.open && this.debugHud.activeTab === 'world') {
+          this.debugHud.syncTimeReadout?.();
+        }
       } else if (t === MSG.WORLD_DELTA) {
+        if (p.worldTime) this.canvas.setWorldTime(p.worldTime);
         if (p.sceneId === this.scene?.id && Array.isArray(p.entities)) {
-          const isTickSnapshot = p.telemetry !== undefined || Array.isArray(p.telegraphs);
-          if (!isTickSnapshot && p.entities.length === 1) {
-            const incoming = p.entities[0];
-            const idx = this.canvas.entities.findIndex((e) => e.id === incoming.id);
-            if (idx >= 0) this.canvas.entities[idx] = incoming;
-            else this.canvas.entities.push(incoming);
-          } else {
+          const isFullSnapshot = p.partial !== true && (p.fullSnapshot === true || p.telemetry !== undefined);
+          if (isFullSnapshot) {
             this.canvas.entities = p.entities;
+          } else {
+            // Incremental single- or multi-entity upsert — NEVER wipes other scene tokens!
+            const byId = new Map(this.canvas.entities.map((e) => [e.id, e]));
+            for (const incoming of p.entities) {
+              if (!incoming || !incoming.id) continue;
+              byId.set(incoming.id, incoming);
+            }
+            this.canvas.entities = [...byId.values()];
           }
         }
         if (p.telegraphs !== undefined) {
@@ -280,6 +387,7 @@ class VttMmorpgApp {
       } else if (t === MSG.TOKEN_TELEPORT) {
         const ent = this.canvas.entities.find((e) => e.id === p.entityId);
         if (ent) { ent.x = p.x; ent.y = p.y; }
+        this.canvas.snapEntityPosition?.(p.entityId, p.x, p.y);
         this.canvas.addFloatingText(p.x, p.y, p.reason === 'debug_stuck' ? 'STUCK' : 'UNSTUCK', '#38bdf8');
       } else if (t === MSG.SCENE_PATCH && p.scene && p.scene.id === this.scene?.id) {
         this.scene = p.scene;
@@ -332,6 +440,33 @@ class VttMmorpgApp {
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(makePacket(type, payload)));
     }
+  }
+
+  setWorldTime(opts = {}) {
+    const payload = {};
+    if (opts.hour !== undefined && opts.hour !== null && Number.isFinite(Number(opts.hour))) {
+      payload.hour = Number(opts.hour);
+    }
+    if (typeof opts.auto === 'boolean') payload.auto = opts.auto;
+    if (opts.dayCycleMinutes !== undefined && Number.isFinite(Number(opts.dayCycleMinutes))) {
+      payload.dayCycleMinutes = Number(opts.dayCycleMinutes);
+    }
+    if (opts.preset) payload.preset = String(opts.preset);
+
+    this.canvas.setWorldTime(payload);
+    this._updateWorldCompassClock();
+    this.sendWs(MSG.DEBUG_SET_TIME, payload);
+  }
+
+  jumpToChunk(cx, cy) {
+    const targetCx = Math.trunc(Number(cx) || 0);
+    const targetCy = Math.trunc(Number(cy) || 0);
+    if (this.canvas.mode !== 'battle') {
+      this.canvas.mode = 'battle';
+      const btn = document.getElementById('btnToggleWorld');
+      if (btn) btn.textContent = '🌍 World';
+    }
+    this.sendWs(MSG.CHUNK_TRANSITION, { cx: targetCx, cy: targetCy });
   }
 
   toast(text) {
@@ -475,6 +610,7 @@ class VttMmorpgApp {
     chrome.classList.remove('hidden');
     if (this.scene) this.canvas.enterBattleMap(this.scene);
     this.renderMinimalHud();
+    this._updateWorldCompassClock();
   }
 
   showStartMenu() {
@@ -496,6 +632,7 @@ class VttMmorpgApp {
       if (btn) btn.textContent = '🌍 World';
       const loc = document.getElementById('locationBadge');
       if (loc) loc.textContent = found.name || 'Wayfarer Tavern';
+      this._updateWorldCompassClock();
     }
   }
 
@@ -520,6 +657,7 @@ class VttMmorpgApp {
     }
 
     this._updateRealtimeHud();
+    this._updateWorldCompassClock();
   }
 
   isModalOpen() {

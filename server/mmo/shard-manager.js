@@ -5,7 +5,21 @@
  */
 
 import { findSafeUnstuckPosition, isTokenStuckInWall } from '../../shared/world/gridless-geometry.js';
-import { resolveBoundaryCollision } from '../../shared/world/fog-of-war.js';
+import { resolveBoundaryCollision, findNearestSeat } from '../../shared/world/fog-of-war.js';
+import {
+  getChunkSceneById,
+  listCoreChunkScenes,
+  getNeighborChunkTransition,
+  chunkKeyFromCoords,
+  EDGE_TRIGGER_MARGIN_FT,
+} from '../../shared/world/world-chunks.js';
+import {
+  advanceWorldHour,
+  getDayNightState,
+  normalizeWorldHour,
+  DAY_NIGHT_PRESETS,
+  DEFAULT_DAY_CYCLE_MINUTES,
+} from '../../shared/world/day-night.js';
 import {
   ensureCombatantRtState,
   triggerRealtimeSkill,
@@ -85,6 +99,9 @@ export class ShardManager {
   constructor(store) {
     this.store = store;
     this.worldPaused = false;
+    this.worldTimeHours = 21.0;
+    this.worldTimeAuto = true;
+    this.dayCycleMinutes = DEFAULT_DAY_CYCLE_MINUTES;
     /** @type {Map<string, { id: string, scene: object, entities: Map<string, object>, grid: SpatialHashGrid, lastTelegraphs: Array<object> }>} */
     this.shards = new Map();
     /** @type {Map<string, object>} virtual bots for MMO stress testing */
@@ -94,6 +111,37 @@ export class ShardManager {
     this.aoiSavedBroadcasts = 0;
     this.totalBroadcasts = 0;
     this.reloadScenes();
+  }
+
+  getWorldTimeState() {
+    return {
+      ...getDayNightState(this.worldTimeHours),
+      auto: this.worldTimeAuto,
+      dayCycleMinutes: this.dayCycleMinutes,
+    };
+  }
+
+  setWorldTime({ hour, preset, auto, dayCycleMinutes } = {}) {
+    if (typeof preset === 'string') {
+      const key = preset.trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(DAY_NIGHT_PRESETS, key)) {
+        this.worldTimeHours = normalizeWorldHour(DAY_NIGHT_PRESETS[key]);
+      }
+    } else if (hour !== undefined && hour !== null && Number.isFinite(Number(hour))) {
+      this.worldTimeHours = normalizeWorldHour(Number(hour));
+    }
+    if (typeof auto === 'boolean') {
+      this.worldTimeAuto = auto;
+    }
+    if (
+      dayCycleMinutes !== undefined &&
+      dayCycleMinutes !== null &&
+      Number.isFinite(Number(dayCycleMinutes)) &&
+      Number(dayCycleMinutes) > 0
+    ) {
+      this.dayCycleMinutes = Math.max(0.25, Math.min(1440, Number(dayCycleMinutes)));
+    }
+    return this.getWorldTimeState();
   }
 
   reloadScenes() {
@@ -112,6 +160,19 @@ export class ShardManager {
         this.seedSceneNpcs(shard);
         this.shards.set(scene.id, shard);
       }
+    }
+
+    for (const chunkScene of listCoreChunkScenes()) {
+      if (this.shards.has(chunkScene.id)) continue;
+      const shard = {
+        id: chunkScene.id,
+        scene: chunkScene,
+        entities: new Map(),
+        grid: new SpatialHashGrid(30),
+        lastTelegraphs: [],
+      };
+      this.seedSceneNpcs(shard);
+      this.shards.set(chunkScene.id, shard);
     }
   }
 
@@ -142,6 +203,8 @@ export class ShardManager {
         ac: npc.ac ?? 16,
         level: npc.level ?? 1,
         alive: true,
+        seatedOn: null,
+        seatedLabel: null,
         sceneId: shard.id,
       };
       ensureCombatantRtState(ent);
@@ -152,7 +215,7 @@ export class ShardManager {
 
   getShard(sceneId) {
     if (!this.shards.has(sceneId)) {
-      const scene = this.store.getScene(sceneId);
+      const scene = this.store.getScene(sceneId) || getChunkSceneById(sceneId);
       if (!scene) return this.shards.get('tavern_unterwegs') || this.shards.get('oakhaven_square') || [...this.shards.values()][0];
       const shard = {
         id: scene.id,
@@ -187,6 +250,8 @@ export class ShardManager {
       disposition,
       team: entity.team || (entity.kind === 'player' ? 'player' : (disposition === 'hostile' ? 'enemy' : 'neutral')),
       conditions: [],
+      seatedOn: null,
+      seatedLabel: null,
       ...entity,
       sceneId: shard.id,
       x: Number.isFinite(entity.x) ? entity.x : safe.x,
@@ -329,14 +394,154 @@ export class ShardManager {
     );
     entity.x = Number(res.x.toFixed(2));
     entity.y = Number(res.y.toFixed(2));
+    const movedDist = Math.hypot(entity.x - prevX, entity.y - prevY);
+    if (movedDist > 0.35) {
+      entity.seatedOn = null;
+      entity.seatedLabel = null;
+    }
     const rt = ensureCombatantRtState(entity);
     if (Number.isFinite(facingRad)) {
       rt.facingRad = Number(facingRad.toFixed(4));
-    } else if (Math.hypot(entity.x - prevX, entity.y - prevY) > 0.05) {
+    } else if (movedDist > 0.05) {
       rt.facingRad = Number(Math.atan2(entity.y - prevY, entity.x - prevX).toFixed(4));
     }
     shard.grid.upsert(entity.id, entity.x, entity.y);
     return { shard, entity, collided: res.collided };
+  }
+
+  getShardByChunkCoords(cx, cy) {
+    return this.getShard(chunkKeyFromCoords(cx, cy));
+  }
+
+  sitEntityOnSeat(entityId, seatId = null) {
+    const found = this.findEntity(entityId);
+    if (!found) {
+      return { ok: false, error: 'Entity not found.' };
+    }
+    const { shard, entity } = found;
+
+    if (seatId === null || seatId === 'stand') {
+      entity.seatedOn = null;
+      entity.seatedLabel = null;
+      return { ok: true, stoodUp: true, shard, entity };
+    }
+
+    if (entity.alive === false) {
+      return { ok: false, error: 'Cannot sit while defeated.', shard, entity };
+    }
+
+    let seat = null;
+    if (seatId === 'nearest') {
+      seat = findNearestSeat(shard.scene, entity.x, entity.y, 14);
+    } else {
+      const seats = shard.scene.seats || [];
+      seat = seats.find((s) => s.id === seatId)
+        || (shard.scene.interactables || []).find((s) => s.id === seatId && (s.sittable === true || s.kind === 'seat'))
+        || null;
+    }
+
+    if (!seat) {
+      return { ok: false, error: 'No nearby seat found.', shard, entity };
+    }
+
+    const seatPos = seat.seatPos || { x: seat.x, y: seat.y };
+    const dist = Math.hypot(entity.x - seatPos.x, entity.y - seatPos.y);
+    if (dist > 16) {
+      return {
+        ok: false,
+        error: 'Seat is too far away (must be within 16 ft).',
+        distanceFt: Number(dist.toFixed(2)),
+        shard,
+        entity,
+      };
+    }
+
+    entity.x = Number(seatPos.x.toFixed(2));
+    entity.y = Number(seatPos.y.toFixed(2));
+    entity.seatedOn = seat.id;
+    entity.seatedLabel = seat.label || 'Seat';
+    const rt = ensureCombatantRtState(entity);
+    rt.facingRad = Number((seat.seatFacingRad ?? 0).toFixed(4));
+    shard.grid.upsert(entity.id, entity.x, entity.y);
+
+    return { ok: true, seated: true, seat, shard, entity };
+  }
+
+  _findClearChunkSpawn(scene, desiredX, desiredY, radiusFt = 2.5) {
+    const wFt = scene?.widthFt || 120;
+    const hFt = scene?.heightFt || 90;
+    const walls = scene?.walls || [];
+    const obstacles = scene?.obstacles || [];
+    const bounds = { widthFt: wFt, heightFt: hFt };
+
+    const initialProbe = resolveBoundaryCollision(
+      desiredX,
+      desiredY,
+      desiredX,
+      desiredY,
+      radiusFt,
+      walls,
+      obstacles,
+      bounds,
+      false
+    );
+    if (!initialProbe.collided) {
+      return { x: Number(desiredX.toFixed(2)), y: Number(desiredY.toFixed(2)) };
+    }
+
+    const safeMargin = EDGE_TRIGGER_MARGIN_FT + radiusFt + 1.5;
+    const minX = safeMargin;
+    const maxX = wFt - safeMargin;
+    const minY = safeMargin;
+    const maxY = hFt - safeMargin;
+
+    for (const ringFt of [2, 4, 6, 8, 10, 12, 16, 20]) {
+      for (let i = 0; i < 16; i++) {
+        const angle = (i / 16) * Math.PI * 2;
+        const cx = Math.max(minX, Math.min(maxX, desiredX + Math.cos(angle) * ringFt));
+        const cy = Math.max(minY, Math.min(maxY, desiredY + Math.sin(angle) * ringFt));
+        const probe = resolveBoundaryCollision(cx, cy, cx, cy, radiusFt, walls, obstacles, bounds, false);
+        if (!probe.collided) {
+          return { x: Number(cx.toFixed(2)), y: Number(cy.toFixed(2)) };
+        }
+      }
+    }
+
+    const fallback = scene?.safeSpawn || { x: wFt * 0.5, y: hFt * 0.5 };
+    return { x: Number(fallback.x.toFixed(2)), y: Number(fallback.y.toFixed(2)) };
+  }
+
+  checkEdgeChunkTransition(entityId) {
+    const found = this.findEntity(entityId);
+    if (!found) return null;
+    const { shard, entity } = found;
+    if (entity.kind !== 'player' || entity.alive === false) return null;
+
+    const r = entity.radiusFt || 2.5;
+    const transition = getNeighborChunkTransition(shard.scene, entity.x, entity.y, r);
+    if (!transition) return null;
+
+    const destShard = this.getShard(transition.targetSceneId);
+    const clearSpawn = this._findClearChunkSpawn(destShard?.scene, transition.spawnX, transition.spawnY, r);
+
+    const nextRes = this.joinEntity(transition.targetSceneId, {
+      ...entity,
+      x: clearSpawn.x,
+      y: clearSpawn.y,
+      seatedOn: null,
+      seatedLabel: null,
+    });
+
+    return {
+      transitioned: true,
+      transition: {
+        ...transition,
+        spawnX: nextRes.entity.x,
+        spawnY: nextRes.entity.y,
+      },
+      shard: nextRes.shard,
+      entity: nextRes.entity,
+    };
   }
 
   /** Executes a live real-time PF2e-ORC skill against the shard's entities. */
@@ -467,6 +672,7 @@ export class ShardManager {
       const e = shard.entities.get(id);
       if (e) visible.push(e);
     }
+    visible.sort((a, b) => String(a.id).localeCompare(String(b.id)));
     this.totalBroadcasts += 1;
     if (totalInShard > visible.length) {
       this.aoiSavedBroadcasts += (totalInShard - visible.length);
@@ -525,6 +731,10 @@ export class ShardManager {
     const rtOutputs = [];
 
     if (!this.worldPaused) {
+      if (this.worldTimeAuto) {
+        this.worldTimeHours = advanceWorldHour(this.worldTimeHours, dtSec, this.dayCycleMinutes);
+      }
+
       // 1. Advance virtual MMO stress-test bot swarm smoothly
       if (this.bots.size > 0) {
         for (const bot of this.bots.values()) {
@@ -601,6 +811,7 @@ export class ShardManager {
     }
     return {
       worldPaused: this.worldPaused,
+      worldTime: this.getWorldTimeState(),
       tickCount: this.tickCount,
       lastTickMs: this.lastTickMs,
       realPlayers,

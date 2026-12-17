@@ -16,8 +16,18 @@ import { runRuleCoachTortureSuite } from '../shared/pf2e/validator.js';
 import { runMonteCarloBatch } from '../shared/pf2e/combat-engine.js';
 import { evaluateDegreeOfSuccess, resolveModifiers, createModifier } from '../shared/pf2e/math.js';
 import { getMapPenalty } from '../shared/pf2e/realtime-combat.js';
+import { DAY_NIGHT_PRESETS } from '../shared/world/day-night.js';
 
 const DEFAULT_SCENE_ID = 'tavern_unterwegs';
+
+const CHUNK_WAYPOINTS = Object.freeze([
+  { cx: 0, cy: 0, label: '(0, 0) Wayfarer Tavern' },
+  { cx: 0, cy: 1, label: '(0, 1) South Forest Road' },
+  { cx: 1, cy: 0, label: '(1, 0) East Woodland Glade' },
+  { cx: -1, cy: 0, label: '(-1, 0) West Brook & Bridge' },
+  { cx: 0, cy: -1, label: '(0, -1) North Pine Ridge' },
+  { cx: 2, cy: 0, label: '(2, 0) Procedural Frontier' },
+]);
 
 export class DebugHudController {
   constructor(app) {
@@ -46,6 +56,9 @@ export class DebugHudController {
       if (this.open && this.fpsPill) {
         this.fpsPill.textContent = `${this.app.canvas.fps} FPS · ${this.app.canvas.lastFrameMs}ms · RTT ${this.app.rttMs}ms`;
       }
+      if (this.open && this.activeTab === 'world') {
+        this.syncTimeReadout();
+      }
     }, 500);
   }
 
@@ -53,6 +66,26 @@ export class DebugHudController {
     this.open = force !== null ? force : !this.open;
     this.root.classList.toggle('hidden', !this.open);
     if (this.open) this.render();
+  }
+
+  syncTimeReadout() {
+    const wt = this.app.canvas?.worldTime;
+    if (!wt) return;
+    const readout = this.bodyEl?.querySelector('#f3TimeReadout');
+    if (readout) {
+      const next = `${wt.icon || '🌙'} ${wt.clockLabel || '21:00'} · ${wt.phaseLabel || 'Night'}`;
+      if (readout.textContent !== next) readout.textContent = next;
+    }
+    const slider = this.bodyEl?.querySelector('#f3TimeSlider');
+    if (slider && document.activeElement !== slider) {
+      const clamped = Math.max(0, Math.min(23.9, Number(wt.hour) || 0));
+      slider.value = String(Math.round(clamped * 4) / 4);
+    }
+    const autoBtn = this.bodyEl?.querySelector('#btnF3TimeAuto');
+    if (autoBtn) {
+      autoBtn.classList.toggle('active', Boolean(wt.auto));
+      autoBtn.textContent = wt.auto ? '⏱️ Auto Cycle: ON' : '⏱️ Auto Cycle: PAUSED';
+    }
   }
 
   render() {
@@ -245,9 +278,67 @@ export class DebugHudController {
 
   _renderWorld() {
     const ov = this.app.canvas.debugOverlays;
+    const wt = this.app.canvas.worldTime || { hour: 21, clockLabel: '21:00', phaseLabel: 'Night', icon: '🌙', auto: true };
+    const scene = this.app.scene;
+    const cc = scene?.chunkCoords;
+    const curCx = Number.isFinite(cc?.cx) ? cc.cx : 0;
+    const curCy = Number.isFinite(cc?.cy) ? cc.cy : 0;
+    const sliderVal = Math.max(0, Math.min(23.9, Math.round((Number(wt.hour) || 0) * 4) / 4));
+
     this.bodyEl.innerHTML = `
       <div class="card" style="margin-bottom:10px;">
-        <h3>🌍 LOD Transitions (0 → 4), Fog of War &amp; Gridless Overlays</h3>
+        <h3>🔍 Interactive Collision Hitboxes &amp; Fog of War Inspector</h3>
+        <div class="f3-check-grid" style="margin-bottom:6px;">
+          <label><input type="checkbox" id="ovCollisionInspector" ${ov.showCollisionInspector ? 'checked' : ''} /> 🎯 Interactive Hitbox &amp; Collision Inspector (Hover any object!)</label>
+          <label><input type="checkbox" id="ovFogDiagnostic" ${ov.showFogDiagnostic ? 'checked' : ''} /> 🌫️ Fog of War 3-State Diagnostic Layer (Unexplored / Explored / Visible)</label>
+          <label><input type="checkbox" id="ovBounds" ${ov.showBoundaries ? 'checked' : ''} /> 🧱 Basic Wall &amp; Furniture Outlines</label>
+          <label><input type="checkbox" id="ovFeet" ${ov.showFeetGrid ? 'checked' : ''} /> 📏 10-ft Reference Lines</label>
+          <label><input type="checkbox" id="ovReach" ${ov.showReachRings ? 'checked' : ''} /> ⚔️ 5-ft Melee Reach Rings</label>
+          <label><input type="checkbox" id="ovRays" ${ov.showVisibilityRays ? 'checked' : ''} /> 🔦 2D Visibility Rays</label>
+        </div>
+        <div class="muted" style="font-size:0.74rem;">
+          Tip: Hover walls, windows, doors, tables, chairs, trees, or rocks on the map to inspect exact collision bounds, sight occlusion, and sittable status in Feet.
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;">🌅 Dynamic Day/Night Atmospheric Filter</h3>
+          <span class="pill gold" id="f3TimeReadout">${wt.icon || '🌙'} ${wt.clockLabel || '21:00'} · ${wt.phaseLabel || 'Night'}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:9px;">
+          <span class="muted" style="font-size:0.74rem;min-width:34px;">00:00</span>
+          <input id="f3TimeSlider" class="f3-time-slider" type="range" min="0" max="23.9" step="0.25" value="${sliderVal}" style="flex:1;" />
+          <span class="muted" style="font-size:0.74rem;min-width:34px;text-align:right;">23:54</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+          <button type="button" data-time-preset="dawn">🌅 Dawn</button>
+          <button type="button" data-time-preset="day">☀️ Day</button>
+          <button type="button" data-time-preset="dusk">🌇 Dusk</button>
+          <button type="button" data-time-preset="night">🌙 Night</button>
+          <button type="button" id="btnF3TimeAuto" class="${wt.auto ? 'active' : ''}">${wt.auto ? '⏱️ Auto Cycle: ON' : '⏱️ Auto Cycle: PAUSED'}</button>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;">
+          <input type="checkbox" id="ovDayNightEnabled" ${this.app.canvas.dayNightEnabled ? 'checked' : ''} />
+          <span>Enable Day/Night Filter</span>
+        </label>
+      </div>
+
+      <div class="card" style="margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;">🗺️ Seamless Chunk World Navigator (120 × 90 ft Standard Chunks)</h3>
+          <span class="pill" id="f3ChunkCoordPill">Chunk (${curCx}, ${curCy}) · ${scene?.name || 'Wayfarer Tavern'}</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${CHUNK_WAYPOINTS.map((wp) => {
+            const isCurrent = wp.cx === curCx && wp.cy === curCy;
+            return `<button type="button" class="${isCurrent ? 'primary' : ''}" data-chunk-cx="${wp.cx}" data-chunk-cy="${wp.cy}">${wp.label}</button>`;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>🌍 World Globe LODs (0 → 4) &amp; Stuck Recovery</h3>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
           <button data-lod="0">LOD 0 (3D Globe)</button>
           <button data-lod="1">LOD 1 (Continent)</button>
@@ -255,18 +346,58 @@ export class DebugHudController {
           <button data-lod="3">LOD 3 (Local)</button>
           <button data-lod="4" class="primary">LOD 4 (Battle Map Feet)</button>
         </div>
-        <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
-          <label><input type="checkbox" id="ovFeet" ${ov.showFeetGrid ? 'checked' : ''} /> 10-ft Reference Lines</label>
-          <label><input type="checkbox" id="ovBounds" ${ov.showBoundaries ? 'checked' : ''} /> Walls / Windows / Furniture Boundaries</label>
-          <label><input type="checkbox" id="ovReach" ${ov.showReachRings ? 'checked' : ''} /> 5-ft Melee Reach Rings</label>
-          <label><input type="checkbox" id="ovRays" ${ov.showVisibilityRays ? 'checked' : ''} /> 2D Visibility Rays (FoW)</label>
-        </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button id="btnForceStuck" class="danger">🧱 Force Player Stuck in Wall (Stuck Test)</button>
           <button id="btnSelfUnstuck" class="success">🧭 Execute /unstuck</button>
         </div>
       </div>
     `;
+
+    // Card 1: Inspector & FoW toggles
+    this.bodyEl.querySelector('#ovCollisionInspector').onchange = (e) => {
+      ov.showCollisionInspector = e.target.checked;
+      if (!e.target.checked) this.app.canvas._hoveredCollider = null;
+    };
+    this.bodyEl.querySelector('#ovFogDiagnostic').onchange = (e) => { ov.showFogDiagnostic = e.target.checked; };
+    this.bodyEl.querySelector('#ovBounds').onchange = (e) => { ov.showBoundaries = e.target.checked; };
+    this.bodyEl.querySelector('#ovFeet').onchange = (e) => { ov.showFeetGrid = e.target.checked; };
+    this.bodyEl.querySelector('#ovReach').onchange = (e) => { ov.showReachRings = e.target.checked; };
+    this.bodyEl.querySelector('#ovRays').onchange = (e) => { ov.showVisibilityRays = e.target.checked; };
+
+    // Card 2: Dynamic Day/Night controls
+    const timeSlider = this.bodyEl.querySelector('#f3TimeSlider');
+    timeSlider.oninput = (e) => {
+      const hour = Number(e.target.value);
+      this.app.setWorldTime({ hour, auto: false });
+      this.syncTimeReadout();
+    };
+    this.bodyEl.querySelectorAll('[data-time-preset]').forEach((btn) => {
+      btn.onclick = () => {
+        const preset = btn.dataset.timePreset;
+        const hour = DAY_NIGHT_PRESETS[preset];
+        if (Number.isFinite(hour)) {
+          this.app.setWorldTime({ hour, auto: false, preset });
+          this.syncTimeReadout();
+        }
+      };
+    });
+    this.bodyEl.querySelector('#btnF3TimeAuto').onclick = () => {
+      const nextAuto = !Boolean(this.app.canvas.worldTime?.auto);
+      this.app.setWorldTime({ auto: nextAuto });
+      this.syncTimeReadout();
+    };
+    this.bodyEl.querySelector('#ovDayNightEnabled').onchange = (e) => {
+      this.app.canvas.dayNightEnabled = e.target.checked;
+    };
+
+    // Card 3: Seamless Chunk Navigator
+    this.bodyEl.querySelectorAll('[data-chunk-cx]').forEach((btn) => {
+      btn.onclick = () => {
+        this.app.jumpToChunk(Number(btn.dataset.chunkCx), Number(btn.dataset.chunkCy));
+      };
+    });
+
+    // Card 4: World Globe LODs & Stuck Recovery
     this.bodyEl.querySelectorAll('[data-lod]').forEach((b) => {
       b.onclick = () => {
         const l = Number(b.dataset.lod);
@@ -274,10 +405,6 @@ export class DebugHudController {
         else this.app.canvas.enterGlobeView(l);
       };
     });
-    this.bodyEl.querySelector('#ovFeet').onchange = (e) => { ov.showFeetGrid = e.target.checked; };
-    this.bodyEl.querySelector('#ovBounds').onchange = (e) => { ov.showBoundaries = e.target.checked; };
-    this.bodyEl.querySelector('#ovReach').onchange = (e) => { ov.showReachRings = e.target.checked; };
-    this.bodyEl.querySelector('#ovRays').onchange = (e) => { ov.showVisibilityRays = e.target.checked; };
     this.bodyEl.querySelector('#btnForceStuck').onclick = () => this.app.sendWs(MSG.DEBUG_FORCE_STUCK, {});
     this.bodyEl.querySelector('#btnSelfUnstuck').onclick = () => this.app.sendWs(MSG.CHAT_SEND, { text: '/unstuck' });
   }

@@ -197,6 +197,41 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold); }
 }
 .top-left-brand { font-family: var(--title-font); font-size: 1.02rem; letter-spacing: 0.06em; color: var(--gold-bright); }
 
+/* Minimal Top-Left World Compass, Chunk Coordinates & Day/Night Clock Pill */
+#worldCompassPill,
+.world-compass-pill {
+  position: fixed; top: 14px; left: 16px; z-index: 30;
+  display: inline-flex; align-items: center; gap: 10px;
+  max-width: calc(100vw - 220px);
+  padding: 5px 7px 5px 13px; border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  color: var(--gold-bright);
+  font-size: 0.77rem; font-weight: 600;
+}
+#worldCompassPill .compass-text {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: #f3e8cf;
+}
+#worldCompassPill .compass-debug-btn {
+  flex-shrink: 0;
+  padding: 3px 10px; border-radius: 999px;
+  font-size: 0.71rem; font-weight: 700; line-height: 1.25;
+  background: rgba(15, 22, 34, 0.86);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #bae6fd;
+  transition: all 0.15s ease;
+}
+#worldCompassPill .compass-debug-btn:hover {
+  border-color: var(--cyan);
+  background: rgba(56, 189, 248, 0.20);
+  color: #e0f2fe;
+}
+
 /* Ephemeral Notification Toast (Top-Center, auto-fades) */
 .toast-shelf {
   position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 60;
@@ -439,6 +474,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold); }
 .test-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 6px 9px; border-radius: 7px; background: var(--surface-2); margin-bottom: 5px; font-size: 0.79rem;
+}
+.f3-check-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 7px 14px;
+}
+.f3-check-grid label {
+  display: inline-flex; align-items: center; gap: 7px; cursor: pointer; font-size: 0.8rem;
+}
+.f3-time-slider {
+  accent-color: var(--gold-bright);
+  padding: 0; border: none; background: transparent; cursor: pointer;
 }
 
 table.data-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
