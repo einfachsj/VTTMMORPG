@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VTTMMORPG — Gridless Real-Time Tactical MMO-RPG</title>
+  <link rel="stylesheet" href="./css/theme.css" />
+</head>
+<body>
+  <!-- Full-Bleed 60fps Tactical Canvas (Illustrated Tavern + Standard FoW / 1:1 V2 World Globe) -->
+  <canvas id="vttCanvas"></canvas>
+
+  <!-- CALM TRANSLUCENT START MENU OVER SERENE ANIMATED FOREST -->
+  <section id="startMenuOverlay" class="start-menu-overlay">
+    <video id="forestBgVideo" class="forest-bg-video" autoplay muted loop playsinline poster="./assets/bg/forest_menu.png">
+      <source src="./assets/bg/forest_ambient.mp4" type="video/mp4" />
+    </video>
+    <div class="forest-vignette"></div>
+    <div class="forest-particles" id="forestParticles"></div>
+
+    <div class="start-menu-card">
+      <h1 class="start-title" id="startTitle">VTTMMORPG</h1>
+      <div class="start-subtitle" id="startSubtitle">Gridless Real-Time Tactical MMO-RPG</div>
+      <nav class="start-nav">
+        <button id="btnMenuCreator" class="primary">Create Character</button>
+        <button id="btnMenuEnter">Enter World</button>
+        <button id="btnMenuInfo">About</button>
+      </nav>
+    </div>
+
+    <div class="start-footer-links">
+    </div>
+  </section>
+
+  <!-- QUIET IN-GAME CHROME -->
+  <div id="inGameChrome" class="hidden">
+    <div class="top-left-badge">
+      <span class="top-left-brand">VTTMMORPG</span>
+      <span class="muted">·</span>
+      <span id="locationBadge">Wayfarer Tavern</span>
+    </div>
+
+    <div class="top-right-pills">
+      <button id="btnToggleWorld" class="top-pill-btn" title="World Map V2 (1:1 Globe &amp; LODs)">🌍 World</button>
+      <button id="btnOpenMenu" class="top-pill-btn" title="Start Menu &amp; Options">☰ Menu</button>
+    </div>
+
+    <!-- Ephemeral Toasts -->
+    <div id="toastShelf" class="toast-shelf"></div>
+
+    <!-- Live Moderator Banner (ONLY when unlocked via admin password) -->
+    <div id="adminBanner" class="admin-banner hidden">
+      <span>🛡️ MOD MODE</span>
+      <button id="btnAdminUnstuckSelf" style="padding:2px 8px;font-size:0.72rem;">Unstuck</button>
+      <button id="btnAdminPauseWorld" style="padding:2px 8px;font-size:0.72rem;">Pause</button>
+      <button id="btnAdminExit" style="padding:2px 8px;font-size:0.72rem;">✖</button>
+    </div>
+
+    <!-- ULTRA-MINIMAL CENTERED BOTTOM HUD: Left Hero Pill | Center Speech-Bubble | Right Real-Time Action Bar -->
+    <footer class="minimal-hud" id="minimalHud">
+      <div class="hud-left" id="hudHeroPill" title="Open Character Sheet &amp; Inventory (C)">
+        <canvas id="hudAvatarCanvas" class="hud-avatar-canvas" width="80" height="80"></canvas>
+        <div class="hud-hero-meta">
+          <div class="hud-hero-name" id="miniName">Bram Ironhand</div>
+          <div class="hud-hero-vitals" id="miniStats">HP 21/21 · AC 18</div>
+        </div>
+        <button id="btnOpenSheet" class="ghost" style="padding:4px 10px;border-radius:999px;font-size:0.74rem;">Character</button>
+      </div>
+
+      <!-- Centered Speech-Bubble Input (Floats above Token + AI Story Hook ready) -->
+      <form id="speechForm" class="hud-speech-box" autocomplete="off">
+        <input id="speechInput" type="text" maxlength="260" placeholder="Speak in the tavern..." aria-label="Send speech bubble" />
+        <button type="submit" class="hud-send-btn" title="Send (appears as a speech bubble above your token)">➤</button>
+      </form>
+
+      <!-- Right Real-Time Regenerating 3-Pip Action Bar + Rolling MAP + Instant Skills + Trade -->
+      <div class="hud-right" id="hudRightActions">
+        <div class="rt-pips" id="rtPips" title="Real-Time PF2e 3-Action Pips (1 pip regens every 1.6s)">
+          <span class="rt-pip full" data-pip-idx="0" style="--fill:100%;"></span>
+          <span class="rt-pip full" data-pip-idx="1" style="--fill:100%;"></span>
+          <span class="rt-pip full" data-pip-idx="2" style="--fill:100%;"></span>
+        </div>
+        <span id="rtMapPill" class="rt-map-pill" title="Rolling Multiple Attack Penalty (resets after 4.5s)">MAP 0</span>
+        <div class="rt-skill-bar" id="rtSkillBar">
+          <button class="rt-skill-btn" data-rt-skill="strike" data-cost="1" title="[1] Strike — 1 Pip · 8.5 ft frontal arc (Applies MAP)"><span class="rt-key">1</span><span>⚔️</span></button>
+          <button class="rt-skill-btn" data-rt-skill="cleave" data-cost="2" title="[2] Power Cleave — 2 Pips · 10.5 ft wide arc +1 die (Applies MAP)"><span class="rt-key">2</span><span>🪓</span></button>
+          <button class="rt-skill-btn" data-rt-skill="shield" data-cost="1" title="[3] Raise Shield — 1 Pip · +2 AC &amp; auto Shield Block for 4.5s"><span class="rt-key">3</span><span>🛡️</span></button>
+          <button class="rt-skill-btn" data-rt-skill="demoralize" data-cost="1" title="[4] Demoralize — 1 Pip · 30 ft Intimidation vs Will DC (Frightened)"><span class="rt-key">4</span><span>😱</span></button>
+          <button class="rt-skill-btn" data-rt-skill="surge" data-cost="2" title="[5] Battle Surge — 2 Pips · 15 ft AoE heal (1d8+4 HP)"><span class="rt-key">5</span><span>✨</span></button>
+        </div>
+        <span class="rt-divider" aria-hidden="true"></span>
+        <button id="btnHudTrade" class="ghost" title="Open Market &amp; Trade">⚖️ Trade</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Interactive F3 Debug & Combined Test Suite HUD (Hidden until F3 pressed) -->
+  <section id="f3Hud" class="f3-hud hidden">
+    <div class="f3-header">
+      <div style="font-weight:800;color:var(--cyan);">🧪 F3 Debug &amp; Test Lab — VTTMMORPG</div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <span class="pill" id="f3FpsPill">60 FPS</span>
+        <button id="btnCloseF3">✖ (F3)</button>
+      </div>
+    </div>
+    <div class="f3-tabs" id="f3Tabs"></div>
+    <div class="f3-body" id="f3Body"></div>
+  </section>
+
+  <!-- Generic Modal Host (Fullscreen Character Creator, Character Sheet, Trade, About, Mod Login) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-window">
+      <div class="modal-header">
+        <h2 id="modalTitle">VTTMMORPG</h2>
+        <button id="btnCloseModal">✖</button>
+      </div>
+      <div id="modalTabs" class="modal-tabs hidden"></div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

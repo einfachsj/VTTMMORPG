@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "1.0.0",
+  "branding": {
+    "title": "VTTMMORPG",
+    "subtitle": "Gridless Real-Time Tactical MMO-RPG",
+    "fontFamily": "'Cinzel', 'Palatino Linotype', Georgia, serif",
+    "fallbackFontStack": "'Cinzel', 'Palatino Linotype', Georgia, serif"
+  },
+  "features": {
+    "startMenuEnabled": true,
+    "characterCreatorOnStart": true,
+    "fogOfWarEnabled": true,
+    "windowAngleSight": true,
+    "realtimeMmoCombat": true,
+    "speechBubbleChat": true,
+    "aiStoryHookEnabled": false,
+    "worldGlobeEnabled": true,
+    "economyEnabled": true,
+    "f3DebugHudEnabled": true,
+    "adminDashboardEnabled": true
+  },
+  "server": {
+    "defaultPort": 3010,
+    "basePaths": [
+      "/pathfinder"
+    ],
+    "startMapId": "tavern_unterwegs",
+    "tickRateHz": 20,
+    "maxPlayersPerShard": 250,
+    "aoiRadiusFt": 115
+  },
+  "gameplay": {
+    "gridlessMovement": true,
+    "unitScaleFtPerGrid": 5,
+    "defaultVisionRangeFt": 60,
+    "windowSightRayCount": 180,
+    "speechBubbleDurationMs": 6500,
+    "marketTaxPct": 5
+  },
+  "aiStoryDirector": {
+    "provider": "passthrough",
+    "timeoutMs": 8000,
+    "maxContextMessages": 20,
+    "allowStoryPatches": true,
+    "allowNpcSpeech": true
+  }
+}

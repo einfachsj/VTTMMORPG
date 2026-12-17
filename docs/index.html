@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VTTMMORPG — Open-Source Documentation</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: 'Cinzel', 'Palatino Linotype', Georgia, serif;
+      background: radial-gradient(circle at 50% 25%, #102026 0%, #070b10 70%);
+      color: #e6dfd1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 32px;
+    }
+    main {
+      max-width: 720px;
+      width: 100%;
+      background: rgba(13, 19, 28, 0.86);
+      border: 1px solid rgba(200, 164, 92, 0.28);
+      border-radius: 14px;
+      padding: 36px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    h1 { margin: 0 0 8px; letter-spacing: 0.22em; color: #c8a45c; font-weight: 600; }
+    p { font-family: system-ui, -apple-system, sans-serif; color: #b7c0cb; line-height: 1.6; }
+    ul { list-style: none; padding: 0; margin: 24px 0 0; display: grid; gap: 12px; }
+    a {
+      display: block;
+      padding: 14px 18px;
+      border-radius: 10px;
+      border: 1px solid rgba(200, 164, 92, 0.22);
+      background: rgba(7, 11, 16, 0.72);
+      color: #e6dfd1;
+      text-decoration: none;
+      font-family: system-ui, -apple-system, sans-serif;
+      transition: border-color 0.2s, transform 0.2s;
+    }
+    a:hover { border-color: #c8a45c; transform: translateY(-1px); }
+    strong { display: block; color: #c8a45c; margin-bottom: 4px; }
+    .back { margin-top: 24px; display: inline-block; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>VTTMMORPG</h1>
+    <p>Open-Source Real-Time Tactical Tabletop MMO-RPG — Curated English Architecture &amp; Developer Documentation.</p>
+    <ul>
+      <li>
+        <a href="./REALTIME_COMBAT_ARCHITECTURE.md">
+          <strong>Real-Time Tactical Combat Architecture</strong>
+          Regenerating 3-Action Pips, Rolling MAP, Ground Telegraphs, and 20Hz Autonomous Monster AI.
+        </a>
+      </li>
+      <li>
+        <a href="./VTTMMORPG_60_AGENT_ROSTER.md">
+          <strong>60-Agent Engineering Roster</strong>
+          Complete 6-Division × 10-Agent architecture map across Combat, Rules, VFX, UI, Server, and Release CI.
+        </a>
+      </li>
+      <li>
+        <a href="./ASSET_STYLE_GUIDE.md">
+          <strong>Asset Style Guide</strong>
+          Obsidian-emerald color system, 1:1 V2 World Globe standard, and uniform studio token pipeline.
+        </a>
+      </li>
+    </ul>
+    <a class="back" href="../">← Return to VTTMMORPG Client</a>
+  </main>
+</body>
+</html>

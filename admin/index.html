@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VTTMMORPG — Admin &amp; GM Console</title>
+  <link rel="stylesheet" href="./admin.css" />
+</head>
+<body>
+  <!-- Login View (Initial Password: 1234) -->
+  <section id="loginView" class="login-wrap">
+    <div class="login-card">
+      <div class="brand-badge">🛡️ VTTMMORPG · PF2E VTT-MMO</div>
+      <h1>Admin &amp; GM Console</h1>
+      <p class="muted">Central command console for live server telemetry, stuck-player rescue, character &amp; inventory inspection, custom WorldPack hot-swap, economy controls, and immutable audit logs.</p>
+      <label class="field-label">Admin Password <span class="muted">(Initial: <code>1234</code>)</span>
+        <input id="inpAdminPassword" type="password" value="1234" placeholder="Enter admin password..." />
+      </label>
+      <label class="field-label">Moderator / GM Name
+        <input id="inpAdminActor" type="text" value="SuperAdmin" placeholder="Enter moderator name..." />
+      </label>
+      <button id="btnAdminLogin" class="primary" style="width:100%;margin-top:10px;">🔓 Sign In to Admin &amp; GM Console</button>
+      <div id="loginError" class="error-box hidden"></div>
+      <div style="margin-top:16px;display:flex;justify-content:space-between;font-size:0.82rem;">
+        <a href="../">← Back to VTTMMORPG</a>
+        <a href="../docs/">📚 Documentation &amp; Wiki</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Authenticated Admin & GM Control Console -->
+  <div id="dashboardView" class="app-shell hidden">
+    <header class="topbar">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <strong style="color:var(--gold-bright);font-size:1.05rem;">🛡️ VTTMMORPG — Admin &amp; GM Console</strong>
+        <span class="pill" id="admVersion">v000001</span>
+        <span class="pill warn hidden" id="defaultPwdWarn">⚠️ Default password 1234 is active — change it in World Controls &amp; Security!</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <a href="../" class="nav-link">🎲 Open VTT</a>
+        <a href="../docs/" class="nav-link">📚 Wiki</a>
+        <button id="btnRefreshAdm">🔄 Refresh</button>
+        <button id="btnLogoutAdm" class="danger">Sign Out</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar" id="admNav">
+        <button class="active" data-mod="overview">📊 Live Telemetry</button>
+        <button data-mod="players">🧭 Players &amp; Unstuck</button>
+        <button data-mod="characters">📜 Characters &amp; Items</button>
+        <button data-mod="world">🗺️ World &amp; Custom Maps</button>
+        <button data-mod="economy">⚖️ Economy &amp; Taxes</button>
+        <button data-mod="settings">⚙️ World Controls &amp; Security</button>
+        <button data-mod="audit">📋 Immutable Audit Logs</button>
+      </aside>
+      <main id="admMain" class="main-panel"></main>
+    </div>
+  </div>
+
+  <script type="module" src="./admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Node 22 Syntax & Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESM syntax check across server, shared, client, and scripts
+        run: |
+          set -e
+          for file in $(find server shared client/js scripts -type f \( -name '*.js' -o -name '*.mjs' \) | sort); do
+            echo "Checking $file"
+            node --check "$file"
+          done
+
+      - name: Verify shared/ isomorphism (no Node builtins or DOM globals)
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const bad = [];
+            function walk(dir) {
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, e.name);
+                if (e.isDirectory()) { walk(p); continue; }
+                if (!e.name.endsWith('.js') && !e.name.endsWith('.mjs')) continue;
+                const src = fs.readFileSync(p, 'utf8');
+                if (/from\s+['\"]node:|require\s*\(\s*['\"]node:/m.test(src)) bad.push(p + ': imports node:* builtin');
+                if (/\b(document|window|localStorage)\.[A-Za-z_]/.test(src)) bad.push(p + ': references browser DOM global');
+              }
+            }
+            walk('shared');
+            if (bad.length) { console.error(bad.join('\n')); process.exit(1); }
+            console.log('Isomorphism check passed for shared/');
+          "
+
+      - name: Run full test suite
+        run: npm test
